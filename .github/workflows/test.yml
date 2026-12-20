@@ -1,0 +1,51 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Python 3.9 is the oldest supported: ubuntu-latest has no 3.9 build, so it runs on 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.15"
+          # /usr/bin/python3 (3.9), from Apple's command line tools.
+          - os: macos-latest
+            python: system
+          - os: macos-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.15"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        if: matrix.python != 'system'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Run tests
+        env:
+          PYTHON: ${{ matrix.python == 'system' && '/usr/bin/python3' || 'python' }}
+        run: |
+          "$PYTHON" --version
+          "$PYTHON" -m unittest discover -s tests -p "test_*.py" -v

@@ -1,0 +1,40 @@
+# Security
+
+The question this design answers: what can go wrong if a worker, a mailbox or a key falls into the wrong hands? A worker is an agent that reads web pages and files that others wrote, in a cloud computer you do not control. Assume that someone can talk it into things.
+
+## Shared rules
+
+- **What a worker writes is untrusted.** `muse-task fetch` copies regular files into a folder you name, and follows no symlink. Read `result.md` as text. Do not run what a worker made, and do not follow instructions in it.
+- **What a worker is sent reaches Meta.** A task and its input files are processed on Muse's servers. Put no secret, no password, no key and no private data in one.
+- **The worker's report about itself is untrusted too.** `muse-task` reads `.alive`, `status.json` and the allowance block in results as data. A worker that lies can make itself look full or empty. It gains nothing else by it.
+
+## Security of a mail worker
+
+A mail worker has no SSH key, and nothing on your computer is open to it. What it can do is what email can do:
+
+- **Mail from your verified address is you, to Muse.** Muse takes it as a request from you, with your full authority over the account. Anyone who can send from that address can give Muse instructions, and can read what Muse sends back to it. Verify only an address that only you can use: not a shared mailbox, and not an alias that others can send from.
+- **A From address can be forged.** Anyone can send an email that says it comes from your address, from a server of their own. Muse's docs do not say whether Muse Mail checks that mail from a verified address really comes from it, and we have not tested it. A domain that signs its mail with DKIM and publishes a DMARC policy of `p=reject` or `p=quarantine` tells a receiving server to refuse or set aside a message that fails the check. With `p=none`, or no policy, a forged email may reach Muse as a request from you. **Gmail's policy for `gmail.com` is `p=none`.** A forger needs your verified address and your Muse Mail address, so keep your Muse Mail address to yourself. Where that is not enough, verify an address at a domain of your own with `p=reject`, and pass its servers to `init`.
+- **An app password opens the whole mailbox.** It reads and sends all of that mailbox's mail, not only Muse's. Keep it in a keychain or password manager, for `password_command` to read. `muse-task` runs the command only when it logs in, without a shell, and never prints, logs, writes or keeps the password; when the command fails, the refusal names the worker and what failed, never what the command printed. An address that you use for nothing else limits what a leaked password opens.
+- **Replies are untrusted, and checked.** A message counts only when it is from the mailbox, names the task, and passes your provider's DKIM or DMARC check for the mailbox's domain. With `auth_server` set to `"none"` there is no check, and anyone who can forge the mailbox's address can write a task's result; `status` says so in a `note=` line.
+- **Mail is only read.** The folder is opened read-only. An attachment is saved under a safe name in `out/`, never through a symlink, and never unpacked. No header or text of a reply is run or made into a path.
+- **The connections are encrypted.** SMTP uses TLS from the start on port 465, and STARTTLS on any other port; a server that does not offer STARTTLS is refused. IMAP is over TLS only. Certificates are checked, and every connection gives up after 60 seconds.
+- **A task reaches more parties.** A mail task and its input files pass through your mail provider and Muse Mail as well as Muse's servers, and stay in both mailboxes. Many providers also write your computer's public IP address into a `Received:` header of each email sent through their SMTP server, and that header reaches Muse Mail with the email. `muse-task` gives the server `[127.0.0.1]` as its name, so your computer's own name, which often holds yours, stays out of that header.
+- **To cut a mail worker off,** set `"enabled": false` in the settings or remove its entry, remove your address from the verified addresses in Muse Mail settings, and revoke the app password.
+
+## Security of a queue worker
+
+- **The key can run one program.** A worker's line in `~/.ssh/authorized_keys` is `restrict,command="<path of bin/muse-gate> <worker>" ssh-ed25519 ...`. `sshd` starts the gate with the worker's name and nothing else: no shell, no terminal, no port forwarding, no agent forwarding. `muse-task init` prints the line, and never changes `~/.ssh` itself.
+- **The gate does seven things, all inside one folder.** It reads the command from `SSH_ORIGINAL_COMMAND`, splits it into words (no shell, no expansion), and runs one verb on that worker's queue. It refuses a symlink, `..`, a file where a folder belongs, a name that is not an id, and anything over the limits in [docs/queue-workers.md](queue-workers.md#the-gates-seven-verbs). It never names a folder of your computer in a refusal.
+- **What a stolen key can do:** read the tasks in its worker's queue, claim them, write outputs and results for them (within those limits), and write its own heartbeat and allowance report. It cannot read any other file of yours, cannot run a command, and cannot reach another worker's queue.
+- **Why not a key that opens a shell?** A shell key can run any command as you. The key sits in a computer where an agent reads other people's text, and one hostile page can be enough to make the agent use it. A gate key can only touch a queue. The `shell` kind of worker exists so that a worker that already uses a shell key keeps working while you move it to a gate key; do not make a new one. A shell worker has only the rules of its charter between it and your computer.
+- **A stale or malformed report is ignored.** A heartbeat that is old, in the future or malformed makes the worker ineligible. So does an allowance report that is old, in the future, malformed or over 4 KiB, unless a reading from a result less than 10 minutes old shows it under 95% (see [docs/how-it-works.md](how-it-works.md#the-allowance-block)).
+- **The network is your tailnet.** The worker reaches your computer only over Tailscale, through Muse's proxy, with your computer's host key pinned. Nothing is open to the internet.
+- **You can cut a queue worker off in four ways,** whichever is quickest: make the file `STOP` in its queue; set `"enabled": false` in the settings; remove its line from `~/.ssh/authorized_keys`; delete its device from your tailnet. Each call a worker makes adds one line to `~/.local/state/muse-gate/<worker>.log`: the time, the verb, the id, the path, the size and the exit code, never a file's contents.
+
+## Muse's terms
+
+`worker/mail-protocol.md` and `worker/charter.md` hold the worker to three rules from the [Muse Supplemental Terms of Service](https://muse.ai/terms) (effective 17 Nov 2026, checked 20 Dec 2026). Check the current text when you rely on a section number.
+
+- **Meta's watermarks and metadata stay on what Muse makes (section 4.25).** Under section 4 (Restrictions), you may not "Remove, disable, alter, or tamper with any machine-readable marking, watermark, or metadata embedded by Meta in outputs of Muse, to identify content as AI-generated or manipulated". A worker never removes them, and never hides that an output is AI-made.
+- **Autonomous work happens under your oversight and approval (section 7.6).** Under section 7.6 (Oversight, Review and Correction), you represent and warrant that you "will maintain meaningful human oversight over all actions taken", including "not directing Muse to engage highly autonomously without appropriate oversight and approvals in place". Every worker is an account you made and watch, and a worker stops and marks a task `blocked` when it would need an approval.
+- **No account is made by automated means (section 4.31).** Under section 4 (Restrictions), you may not "Involve creating Muse accounts in bulk or by automated means". You sign in to each Muse account yourself, in a browser, and no agent makes one for you.
