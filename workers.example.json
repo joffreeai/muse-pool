@@ -1,0 +1,39 @@
+{
+  "workers": [
+    {
+      "name": "muse-1",
+      "note": "A gate worker: its SSH key can run only muse-gate. Its queue is ~/muse-pool/muse-1 unless root says otherwise."
+    },
+    {
+      "name": "muse-2",
+      "root": "~/muse-pool/second-account",
+      "note": "A second Muse account, with its queue in a folder of your choice."
+    },
+    {
+      "name": "muse-3",
+      "enabled": false,
+      "note": "enabled false switches a worker off: no task goes to it, in turn or by name. Its gate still answers, so a task it holds can finish."
+    },
+    {
+      "name": "muse-mail",
+      "kind": "mail",
+      "mailbox": "muse-worker@example.com",
+      "sender": "you@example.com",
+      "login": "you@example.com",
+      "smtp": "smtp.example.com:465",
+      "imap": "imap.example.com:993",
+      "folder": "INBOX",
+      "password_command": ["security", "find-generic-password", "-s", "muse-pool-mail", "-w"],
+      "auth_server": "mx.example.com",
+      "note": "A Muse account reached by email: muse-task mails tasks from your verified address (sender) to its Muse Mail address (mailbox), and reads the replies from your mailbox (login and folder show their defaults). The password stays in your keychain. Its task records are in ~/muse-pool/muse-mail unless root says otherwise."
+    },
+    {
+      "name": "old-shell",
+      "kind": "shell",
+      "root": "~/muse-shell-queue",
+      "files": "~/muse-pool/old-shell-files",
+      "enabled": false,
+      "note": "A worker whose SSH key opens a shell, with a flat queue of one Markdown file per task. For a worker that already works this way."
+    }
+  ]
+}

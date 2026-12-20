@@ -1,0 +1,14 @@
+{
+  "name": "muse-pool",
+  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email.",
+  "owner": {
+    "name": "Joffree AI"
+  },
+  "plugins": [
+    {
+      "name": "muse-pool",
+      "source": "./",
+      "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email."
+    }
+  ]
+}

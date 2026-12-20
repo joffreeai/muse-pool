@@ -1,0 +1,21 @@
+{
+  "name": "muse-pool",
+  "version": "0.1.0",
+  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email.",
+  "author": {
+    "name": "Joffree AI",
+    "url": "https://joffree.ai"
+  },
+  "homepage": "https://github.com/joffreeai/muse-pool",
+  "repository": "https://github.com/joffreeai/muse-pool",
+  "license": "MIT",
+  "keywords": [
+    "muse",
+    "meta",
+    "email",
+    "gmail",
+    "tasks",
+    "voice",
+    "video"
+  ]
+}
