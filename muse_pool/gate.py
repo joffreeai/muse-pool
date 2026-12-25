@@ -57,6 +57,7 @@ MAX_RESULT = config.MAX_TEXT       # the result: 1 MiB
 MAX_ALLOWANCE = 4 << 10            # what `subscription-status status` prints: 4 KiB
 MAX_COMMAND = 4096                 # bytes of $SSH_ORIGINAL_COMMAND
 WATCH_SECONDS = 50                 # a hook run is a minute, and its SSH connection takes a few seconds to open
+TOO_LATE = 90                      # the hook waits 120 s, connecting included: after this, nobody hears the answer
 LOG_MAX = 1 << 20                  # a log over 1 MiB becomes <worker>.log.1, and a new log starts
 EMPTY_LOG = {"verb": "-", "id": "-", "relpath": "-", "bytes": "-", "note": ""}
 AGENT_STATUSES = ("done", "blocked", "failed", "cancelled")     # the others are the gate's: expired, invalid
@@ -139,20 +140,28 @@ class Gate:
             raise Refused("watch takes no argument")
         self.queue_folder("inbox")
         self.queue_folder("claimed")
+        asked = time.time()                              # the wall clock: it runs on while this computer sleeps
         report = self.stdin.read(MAX_ALLOWANCE + 1)      # before the lock: a connection that hangs here must not hold it
+
+        def too_late():
+            """The connection hung, or this computer slept: a wake would be lost, and a heartbeat would be a lie."""
+            return time.time() - asked > TOO_LATE
+
         lock = os.open(self.root / ".watch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 return self.answer("silent", "the last check is still going")
+            if too_late():
+                return self.answer("silent", "the question came too slowly")
             self.keep_allowance(report)
             stopped = os.path.lexists(self.root / "STOP")
             paths.atomic_write(self.root / ".alive", f"{config.iso()} {'stopped' if stopped else 'ok'}\n".encode())
             if stopped:
                 return self.answer("silent", "the owner stopped this worker")
             ends = time.monotonic() + WATCH_SECONDS
-            while True:
+            while not too_late():
                 with runs.locked(self.root):
                     task_id, found = runs.next_run(self.root, time.time())
                 if task_id:
@@ -162,6 +171,7 @@ class Gate:
                 if left <= 0:
                     return self.answer("silent", found)
                 time.sleep(min(1.0, left))
+            return self.answer("silent", "nobody waits for this answer any more")
         finally:
             os.close(lock)
 
@@ -254,11 +264,12 @@ class Gate:
         try:
             with os.fdopen(handle, "wb") as stream:
                 def keep(chunk):
+                    self.still_wanted(task_id, temp)
                     digest.update(chunk)
                     stream.write(chunk)
                 self.receive(size, keep)
             with runs.locked(self.root):
-                task = self.claimed(task_id)            # it may have ended meanwhile
+                task = self.still_wanted(task_id, temp)
                 folder = self.output_folder(task / "out", parts[:-1])
                 os.replace(temp, folder / parts[-1])    # the file arrives whole, or not at all
                 mark_touched(task)
@@ -270,34 +281,46 @@ class Gate:
             raise
         self.say(f"put={args[1]} bytes={size} sha256={digest.hexdigest()} cancel={self.cancelled(task)}")
 
+    def still_wanted(self, task_id, temp):
+        """The task's folder, while the worker has the task and no later call sends the same file."""
+        task = self.claimed(task_id)
+        if not os.path.lexists(temp):
+            raise Refused("a later call sends this file: leave it to that one")
+        return task
+
     def make_room(self, task, parts, size):
         """Check that a file of this size may go to out/<parts>, and open a temporary file for it that has its size already:
         so files that come at the same moment count in full. Returns the temporary file's path and its open handle."""
-        exists, existing_size = self.check_output_path(task / "out", parts)
+        self.check_output_path(task / "out", parts)
         scratch = self.scratch_folder(task)
-        tag = hashlib.sha256("/".join(parts).encode("utf-8")).hexdigest()[:16]
-        for earlier in scratch.glob(f".{tag}.*"):       # this file is sent again: a broken connection can hang for hours
-            earlier.unlink()
-        files = paths.files_under(task / "out", "the task's output files") + paths.files_under(scratch, "the files on their way")
-        if not exists and len(files) >= MAX_FILES:
+        tag = tag_of("/".join(parts))
+        sizes = {tag_of(relative): length for relative, _, length in paths.files_under(task / "out", "the task's output files")}
+        earlier = []
+        for name, path, length in paths.files_under(scratch, "the files on their way"):
+            coming = name[1:17]
+            sizes[coming] = max(length, sizes.get(coming, 0))
+            if coming == tag:
+                earlier.append(path)
+        sizes.pop(tag, None)                            # the file takes the place of its older version
+        if len(sizes) >= MAX_FILES:
             raise Refused(f"the task already has {MAX_FILES} output files")
-        room = min(MAX_FILE, MAX_TASK - sum(length for _, _, length in files) + existing_size)
+        room = min(MAX_FILE, MAX_TASK - sum(sizes.values()))
         if room <= 0:
             raise Refused("the task's output files are already over 2 GiB")
         if size > room:
             raise Refused(f"the file is over {room} bytes ({'1 GiB a file' if room == MAX_FILE else '2 GiB a task'})")
+        for path in earlier:                            # this file is sent again: the call that began it may hang for hours
+            os.truncate(path, 0)                        # frees the disk at once, though that call has the file open
+            os.unlink(path)
         temp = paths.temp_name(scratch, tag)
         handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.ftruncate(handle, size)
         return temp, handle
 
     def check_output_path(self, outputs, parts):
-        """Refuse a path whose folders or file would be a symlink or the wrong kind.
-
-        Returns whether the file a put would replace is there, and its size.
-        """
+        """Refuse a path whose folders or file would be a symlink or the wrong kind."""
         if not os.path.lexists(outputs):
-            return False, 0
+            return
         real_folder(outputs, "output folder")
         current = outputs
         for number, part in enumerate(parts):
@@ -305,16 +328,14 @@ class Gate:
             try:
                 info = os.lstat(current)
             except FileNotFoundError:
-                return False, 0
+                return
             if stat.S_ISLNK(info.st_mode):
                 raise Refused(f"a symlink is in the way: {clean(part)}")
             if number == len(parts) - 1:
                 if not stat.S_ISREG(info.st_mode):
                     raise Refused("a folder is where the output file would go")
-                return True, info.st_size
-            if not stat.S_ISDIR(info.st_mode):
+            elif not stat.S_ISDIR(info.st_mode):
                 raise Refused(f"a file is where a folder would go: {clean(part)}")
-        return False, 0
 
     def output_folder(self, outputs, parts):
         """The folder for an output file, made when it is not there. A symlink or a file in the way is refused."""
@@ -390,6 +411,11 @@ def below(folder, path):
     if first != folder:
         raise Refused(f"the path starts with {folder}/, as in {folder}/notes.txt")
     return split_relpath(rest)
+
+
+def tag_of(relative):
+    """What the name of a temporary file begins with, after its dot: it says which output file it will be."""
+    return hashlib.sha256(relative.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def guide():

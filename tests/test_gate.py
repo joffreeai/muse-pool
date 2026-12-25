@@ -181,6 +181,38 @@ class WatchTests(GateCase):
                 thread.join()
         self.assertEqual(hung[0].lines, ["silent: a task is being worked on"])
 
+    def test_a_question_that_comes_too_slowly_changes_nothing(self):
+        """Its connection hung for hours, and nobody hears the answer: no wake is lost on it, and it is no heartbeat."""
+        self.put_task("muse-2", "task-one")
+        with mock.patch.object(gate, "TOO_LATE", -1):
+            self.assertEqual(self.watch(stdin=sample_allowance()).lines, ["silent: the question came too slowly"])
+        self.assertTrue((self.root / "inbox" / "task-one").is_dir())
+        self.assertFalse((self.root / ".alive").exists())
+        self.assertFalse((self.root / "status.json").exists())
+        self.assertEqual(self.watch().lines[0][:6], "wake: ")
+
+    def test_a_check_that_this_computer_slept_through_wakes_nobody(self):
+        """The lid is closed in the middle of a check. Hours later a task comes, just as the old check goes on."""
+        clock, case = [time.time()], self
+
+        class Clock:
+            """Stands for the module `time`. As on a Mac, the monotonic clock stops while the computer sleeps."""
+            monotonic = staticmethod(time.monotonic)
+
+            @staticmethod
+            def time():
+                return clock[0]
+
+            @staticmethod
+            def sleep(seconds):
+                clock[0] += 7200
+                case.put_task("muse-2", "task-one")
+
+        with mock.patch.object(gate, "time", Clock):
+            run = self.watch(wait=30)
+        self.assertEqual(run.lines, ["silent: nobody waits for this answer any more"])
+        self.assertTrue((self.root / "inbox" / "task-one").is_dir())
+
     def test_wakes_the_moment_a_task_arrives(self):
         folder = self.put_task("muse-2", "task-late", where="tmp")
 
@@ -589,6 +621,21 @@ class Slow:
         return self.data.read(size)
 
 
+class Parts:
+    """A stdin that gives its first part at once, and waits for the test before each later one."""
+
+    def __init__(self, *parts):
+        self.parts, self.reads = list(parts), 0
+        self.waiting, self.go = threading.Event(), threading.Event()
+
+    def read(self, size=-1):
+        self.reads += 1
+        if self.reads > 1:
+            self.waiting.set()
+            self.go.wait(30)
+        return self.parts.pop(0) if self.parts else b""
+
+
 class SideBySideTests(GateCase):
     """Several calls at once: an agent that sends files side by side, and the owner's own commands in between."""
 
@@ -635,15 +682,55 @@ class SideBySideTests(GateCase):
     def test_a_file_that_is_sent_again_takes_the_place_of_the_one_that_hangs(self):
         """Muse's computer went away in the middle of a file, and this computer has not heard of it yet."""
         folder = self.claimed("task-one")
-        hanging = Slow(b"x" * 12)
+        hanging = Parts(b"x" * 4, b"x" * 4, b"x" * 4)
         with mock.patch.object(gate, "MAX_TASK", 20):
             result = self.in_background(lambda: self.gate("put task-one out/a 12", hanging))
-            self.assertTrue(hanging.started.wait(10))
-            self.assertEqual(self.gate_put("task-one out/a", b"y" * 12).code, 0)
+            self.assertTrue(hanging.waiting.wait(10))
+            (first,) = (folder / ".tmp").iterdir()
+            with open(first, "rb") as still_open:
+                self.assertEqual(self.gate_put("task-one out/a", b"y" * 12).code, 0)
+                self.assertEqual(os.fstat(still_open.fileno()).st_size, 0, "its disk space is free, though the call goes on")
             hanging.go.set()
-            self.assertEqual(result().code, 1)
+            self.assertRefused(result(), "a later call sends this file")
+            self.assertEqual(hanging.reads, 2, "it stops at the next part, and does not read to the end")
         self.assertEqual((folder / "out" / "a").read_bytes(), b"y" * 12)
         self.assertEqual(self.leftovers(), [])
+
+    def test_the_last_call_for_a_file_wins_even_at_the_last_moment(self):
+        folder = self.claimed("task-one")
+        slow = Slow(b"x" * 12)
+        result = self.in_background(lambda: self.gate("put task-one out/a 12", slow))
+        self.assertTrue(slow.started.wait(10))
+        with runs.locked(self.root):
+            slow.go.set()                               # the whole file is there, and waits for the lock to be moved
+            time.sleep(0.2)
+            (first,) = (folder / ".tmp").iterdir()
+            first.unlink()                              # what a later call for the same file does
+        self.assertRefused(result(), "a later call sends this file")
+        self.assertFalse((folder / "out" / "a").exists())
+
+    def test_a_second_call_that_is_refused_leaves_the_first_one_alone(self):
+        folder = self.claimed("task-one")
+        first = Slow(b"x" * 12)
+        with mock.patch.object(gate, "MAX_FILE", 15):
+            result = self.in_background(lambda: self.gate("put task-one out/a 12", first))
+            self.assertTrue(first.started.wait(10))
+            self.assertRefused(self.gate_put("task-one out/a", b"y" * 16), "over 15 bytes")
+            first.go.set()
+            self.assertEqual(result().code, 0)
+        self.assertEqual((folder / "out" / "a").read_bytes(), b"x" * 12)
+
+    def test_a_file_and_its_new_version_on_the_way_count_once(self):
+        self.claimed("task-one")
+        self.assertEqual(self.gate_put("task-one out/a", b"x" * 14).code, 0)
+        newer = Slow(b"y" * 15)
+        with mock.patch.object(gate, "MAX_TASK", 20), mock.patch.object(gate, "MAX_FILES", 2):
+            result = self.in_background(lambda: self.gate("put task-one out/a 15", newer))
+            self.assertTrue(newer.started.wait(10))
+            self.assertRefused(self.gate_put("task-one out/b", b"z" * 6), "over 5 bytes (2 GiB a task)")
+            self.assertEqual(self.gate_put("task-one out/b", b"z" * 5).code, 0)
+            newer.go.set()
+            self.assertEqual(result().code, 0)
 
     def test_a_late_agent_and_a_new_wake_at_the_same_moment(self):
         """The agent of wake 1 asks just as the hook is told to wake another one: only the new one gets the task."""

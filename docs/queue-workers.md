@@ -70,7 +70,7 @@ A worker sends one verb per SSH call. The gate reads the verb from `$SSH_ORIGINA
 | `watch` | Reads raw `subscription-status status` output from stdin into `status.json`, writes `.alive`, and waits up to 50 seconds for a ready task | One line: `wake: ` and the `claim` command to run, or `silent: ` and a reason |
 | `claim <id> <number>` | Starts the run for wake `<number>` (refusing older wake numbers; repeating the same wake number adds no run) | Run header, `worker/how-to-work.md` (with `<id>` filled in), the list of input files, the list of output files sent so far, and `task.md` last |
 | `get <id> in/<path>` | Streams one input file | The file's exact bytes |
-| `put <id> out/<path> <bytes>` | Writes stdin into one output file, whole or not at all: when anything but `<bytes>` bytes comes, it keeps nothing and exits 1 | `put=out/<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
+| `put <id> out/<path> <bytes>` | Writes stdin into one output file, whole or not at all: when anything but `<bytes>` bytes comes, it keeps nothing and exits 1. When the same file is sent again meanwhile, the later call wins and this one is refused | `put=out/<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
 | `touch <id>` | Asks whether the task was cancelled, and shows you that the agent is at work (`age=` in `muse-task status`). It does not make a run longer | `cancel=no` or `cancel=yes` |
 | `finish <id> <status> <bytes>` | Writes stdin (exactly `<bytes>` bytes) into `result.md`, records `<status>`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` (or `already=yes` on a retry) |
 
@@ -89,7 +89,7 @@ Limits:
 
 - Task and worker ids: `[a-z0-9][a-z0-9-]{2,63}`.
 - Relative paths in `in/` and `out/`: at most 8 levels deep and 255 bytes, with no `..`, empty segment, or control character. Symlinks are never followed.
-- File sizes and counts: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task (files still on their way count in full), 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 4 KiB for the allowance text piped to `watch`, and 4096 bytes for `$SSH_ORIGINAL_COMMAND`.
+- File sizes and counts: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task (a file still on its way counts in full, and a file that replaces another counts once), 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 4 KiB for the allowance text piped to `watch`, and 4096 bytes for `$SSH_ORIGINAL_COMMAND`.
 - Run timing: Muse cuts an agent run off after 10 minutes (`600` seconds; `muse-pool` counts it as over 660 seconds after its claim). Each task gets at most 6 runs. An unanswered wake repeats after 3 minutes (180 seconds), doubling each time. A worker whose hook has been quiet for 5 minutes (300 seconds) or whose agent left two or more wakes unanswered is passed over.
 
 ## The worker's files

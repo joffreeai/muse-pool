@@ -317,11 +317,12 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn(allowance.REQUEST, read("docs/how-it-works.md"))
 
     def test_the_queue_numbers_in_the_docs_are_the_code_s(self):
-        self.assertEqual((runs.RUN_LIMIT, runs.RUN_OVER, runs.MAX_RUNS, runs.START_LIMIT, pool.ALIVE_MAX, gate.WATCH_SECONDS),
-                         (600, 660, 6, 180, 300, 50))
+        self.assertEqual((runs.RUN_LIMIT, runs.RUN_OVER, runs.MAX_RUNS, runs.START_LIMIT, pool.ALIVE_MAX, gate.WATCH_SECONDS,
+                          gate.TOO_LATE), (600, 660, 6, 180, 300, 50, 90))
         checks = {
             "docs/how-it-works.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
-                                     f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes"],
+                                     f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes",
+                                     f"{gate.TOO_LATE} seconds"],
             "docs/queue-workers.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
                                       f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes",
                                       f"{gate.WATCH_SECONDS} seconds"],

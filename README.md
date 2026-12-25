@@ -86,7 +86,7 @@ Your agent writes the task, submits it, waits for it to end, and saves `result.m
 
 ## What's tested
 
-- **Queue workers:** The queue passes its tests, and an end-to-end test against a real SSH server on one computer. The restricted key has not yet run with a live Muse account.
+- **Queue workers:** the queue passes its tests, an end-to-end test against a real SSH server on one computer, and trial tasks with another language model in Muse's place, one of them cut off after 10 minutes and finished by a second run. It has not yet run with a live Muse account.
 - **Mail workers:** tested with Claude Code on macOS, Gmail, and one Muse account. Tasks with text and files went both ways.
 - **Untested:** Codex, Gemini CLI, other mail providers, Linux, and WSL. It is plain Python and a `SKILL.md`, so it may work. Open a [setup report](https://github.com/joffreeai/muse-pool/issues/new?template=setup-report.md) if you try it.
 
