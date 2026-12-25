@@ -25,7 +25,7 @@ from unittest import mock
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL))
 
-from muse_pool import allowance, config, gate, mail, paths, pool, task  # noqa: E402
+from muse_pool import allowance, config, gate, mail, paths, pool, runs, task  # noqa: E402
 
 KEY_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 # The lines around a private key, each in two pieces, so that no scanner takes a test file for a file that holds one.
@@ -250,9 +250,6 @@ class PoolTestCase(unittest.TestCase):
         worker = self.worker(name)
         for folder in config.QUEUE_FOLDERS:
             (worker.root / folder).mkdir(parents=True, exist_ok=True)
-        if worker.kind == "shell":
-            (worker.files / "in").mkdir(parents=True, exist_ok=True)
-            (worker.files / "out").mkdir(parents=True, exist_ok=True)
         return worker
 
     def pool_of(self, *names):
@@ -297,12 +294,12 @@ class PoolTestCase(unittest.TestCase):
 
     # --- running the gate and the command, in this process
 
-    def gate(self, command, stdin=b"", worker="muse-2", stdout=None):
-        """One gate call, as sshd would make it. `command` is what the worker sent."""
+    def gate(self, command, stdin=b"", worker="muse-2", stdout=None, words=None):
+        """One gate call, as sshd would make it. `command` is what the worker sent (or `words` as argv)."""
         if isinstance(command, str):
             command = command.encode("utf-8")
         out, err = stdout or io.BytesIO(), io.StringIO()
-        code = gate.run(worker, command, io.BytesIO(stdin) if isinstance(stdin, bytes) else stdin, out, err)
+        code = gate.run(worker, command, io.BytesIO(stdin) if isinstance(stdin, bytes) else stdin, out, err, words=words)
         return Run(code, out.getvalue() if hasattr(out, "getvalue") else b"", err.getvalue())
 
     def cli(self, *argv, stdin=""):

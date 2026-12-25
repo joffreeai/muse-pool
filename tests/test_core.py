@@ -179,31 +179,24 @@ class SettingsTests(PoolTestCase):
 
     def test_a_worker_with_only_a_name_is_a_gate_worker_with_a_root_in_the_home_folder(self):
         worker, = self.load("muse-2")
-        self.assertEqual((worker.name, worker.kind, worker.enabled, worker.files), ("muse-2", "gate", True, None))
+        self.assertEqual((worker.name, worker.kind, worker.enabled), ("muse-2", "gate", True))
         self.assertEqual(worker.root, self.home / "muse-pool" / "muse-2")
 
     def test_roots_may_start_with_a_tilde_or_be_absolute(self):
         a, b = self.load({"name": "w-one", "root": "~/queues/one"}, {"name": "w-two", "root": str(self.home / "queues" / "two")})
         self.assertEqual((a.root, b.root), (self.home / "queues" / "one", self.home / "queues" / "two"))
 
-    def test_a_shell_worker_needs_a_root_and_has_files(self):
-        worker, = self.load({"name": "legacy", "kind": "shell", "root": "~/legacy-queue"})
-        self.assertEqual((worker.kind, worker.files), ("shell", self.home / "muse-pool" / "legacy"))
-        worker, = self.load({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        self.assertEqual(worker.files, self.home / "legacy-files")
-        with self.assertRaisesRegex(config.SettingsError, "needs a root"):
-            self.load({"name": "legacy", "kind": "shell"})
-
     def test_settings_that_are_refused(self):
         cases = {
             "an unknown key": ({"name": "muse-2", "color": "red"}, "not one of"),
+            "the removed files key": ({"name": "muse-2", "files": "~/f"}, "not one of"),
             "a bad name": ({"name": "Muse 2"}, "name matches"),
             "a name with a newline": ({"name": "muse-2\n"}, "name matches"),
             "no name": ({"kind": "gate"}, "name matches"),
             "a bad kind": ({"name": "muse-2", "kind": "ssh"}, "kind is one of"),
+            "the removed shell kind": ({"name": "muse-2", "kind": "shell"}, "kind is one of"),
             "enabled as text": ({"name": "muse-2", "enabled": "yes"}, "enabled is true or false"),
             "a note that is not text": ({"name": "muse-2", "note": 5}, "note is text"),
-            "files on a gate worker": ({"name": "muse-2", "files": "~/f"}, "only a shell worker has files"),
             "a relative root": ({"name": "muse-2", "root": "queues/two"}, "absolute path"),
             "a root that is not text": ({"name": "muse-2", "root": 5}, "is a path"),
             "a worker that is not an object": (5, "a worker is an object"),
@@ -224,9 +217,7 @@ class SettingsTests(PoolTestCase):
             self.load("muse-2", "muse-2")
         cases = [({"name": "a-one", "root": "~/q"}, {"name": "b-one", "root": "~/q"}),
                  ({"name": "a-one", "root": "~/q"}, {"name": "b-one", "root": "~/q/inner"}),
-                 ({"name": "a-one", "root": "~/q/inner"}, {"name": "b-one", "root": "~/q"}),
-                 ({"name": "a-one", "kind": "shell", "root": "~/s", "files": "~/f"}, {"name": "b-one", "root": "~/f/x"}),
-                 ({"name": "a-one", "kind": "shell", "root": "~/s", "files": "~/s2"}, {"name": "b-one", "kind": "shell", "root": "~/t", "files": "~/s2"})]
+                 ({"name": "a-one", "root": "~/q/inner"}, {"name": "b-one", "root": "~/q"})]
         for first, second in cases:
             with self.subTest(first=first, second=second):
                 with self.assertRaisesRegex(config.SettingsError, "same or inside one another"):
@@ -275,10 +266,9 @@ class SettingsTests(PoolTestCase):
         data = json.loads(example.read_text())
         workers = config.workers_from(data)
         self.assertGreaterEqual(len(workers), 2)
-        self.assertIn("shell", [worker.kind for worker in workers], "the example shows the shell kind too")
+        self.assertEqual(sorted({worker.kind for worker in workers}), ["gate", "mail"])
         for worker in workers:
-            for folder in worker.folders():
-                self.assertTrue(str(folder).startswith(str(self.home)), "folders in the example are under ~/")
+            self.assertTrue(str(worker.root).startswith(str(self.home)), "folders in the example are under ~/")
 
 
 class KeyTests(unittest.TestCase):

@@ -142,15 +142,14 @@ class MailSettingsTests(PoolTestCase):
         self.assertNotIn(secret, str(caught.exception))
 
     def test_mail_settings_are_refused_on_the_other_kinds(self):
-        for kind, extra in (("gate", {"mailbox": MAILBOX}), ("gate", {"login": SENDER}), ("gate", {"folder": "INBOX"}),
-                            ("shell", {"sender": SENDER, "root": "~/q"}), ("gate", {"auth_server": AUTH_SERVER}),
-                            ("shell", {"password_command": ["x"], "root": "~/q"})):
-            with self.subTest(kind=kind, key=list(extra)[0]):
+        for extra in ({"mailbox": MAILBOX}, {"sender": SENDER}, {"login": SENDER}, {"folder": "INBOX"},
+                      {"auth_server": AUTH_SERVER}, {"password_command": ["x"]}):
+            with self.subTest(key=list(extra)[0]):
                 with self.assertRaisesRegex(config.SettingsError, "only a mail worker has"):
-                    config.workers_from({"workers": [dict({"name": "muse-2", "kind": kind}, **extra)]})
+                    config.workers_from({"workers": [dict({"name": "muse-2", "kind": "gate"}, **extra)]})
 
     def test_a_mail_worker_has_no_files_folder(self):
-        with self.assertRaisesRegex(config.SettingsError, "only a shell worker has files"):
+        with self.assertRaisesRegex(config.SettingsError, "not one of"):
             config.workers_from({"workers": [mail_entry(files="~/files")]})
 
     def test_two_workers_cannot_share_a_folder(self):
@@ -960,7 +959,6 @@ class InitTests(PoolTestCase):
             (("--kind", "mail", "--mailbox", MAILBOX, "--password-command", "x"), "a mail worker needs sender"),
             (self.OPTIONS[:-1] + ("security 'unclosed",), "--password-command cannot be split into words: check its quotes"),
             (self.OPTIONS[:-1] + ("",), "--password-command is empty"),
-            (self.OPTIONS + ("--files", "~/files"), "only a shell worker has files"),
         ]
         for options, reason in cases:
             with self.subTest(options=options):

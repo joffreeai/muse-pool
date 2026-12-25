@@ -2,19 +2,20 @@
 
     python3 -m unittest discover -s tests -v
 
-Both kinds of worker run here. A gate worker's side of a task is done with the real gate (`self.gate`). A shell worker's
-side is done by hand, the way its charter says: move the file between folders and write a result beside it.
+A gate worker's side of a task is done with the real gate (`self.gate`). Mail workers are tested in tests/test_mail.py.
 """
 import hashlib
 import json
 import os
+import shutil
 import stat
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from support import PEM_HEAD, PEM_TAIL, PoolTestCase, allowance, config, fake_key, paths, pool
+from support import PEM_HEAD, PEM_TAIL, PoolTestCase, config, fake_key, gate, mail_entry, paths, pool, runs
 
 NOW = datetime(2026, 1, 15, 5, 11, 2, tzinfo=timezone.utc)
 
@@ -33,6 +34,12 @@ class Clock:
         self.now += seconds
         if self.on_sleep:
             self.on_sleep(len(self.sleeps))
+
+
+def write_runs(folder, entries):
+    """Write `runs` lines [(datetime_utc, word), ...]."""
+    lines = [f"{config.iso(moment)} {word}" for moment, word in entries]
+    (folder / "runs").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
 class SmallThingsTests(PoolTestCase):
@@ -54,14 +61,20 @@ class SmallThingsTests(PoolTestCase):
         self.assertEqual(pool.yaml_scalar('say "hi"'), '"say \\"hi\\""')
 
     def test_front_matter_is_read_from_the_top_of_a_file(self):
-        path = self.file("t.md", "---\nid: task-one\nstatus: 'blocked'\ndeadline: 2026-01-15T05:11:02Z\nread_paths:\n  - ~/x\n---\nbody: not this\n")
-        self.assertEqual(pool.read_front_matter(path), {"id": "task-one", "status": "blocked", "deadline": "2026-01-15T05:11:02Z", "read_paths": ""})
+        path = self.file("t.md", "---\nid: task-one\nstatus: 'blocked'\ndeadline: 2026-01-15T05:11:02Z\n---\nbody: not this\n")
+        self.assertEqual(pool.read_front_matter(path), {"id": "task-one", "status": "blocked", "deadline": "2026-01-15T05:11:02Z"})
         for text in ("no fence\nid: x\n", "---\nid: x\nno closing fence\n", "", "\n---\nid: x\n---\n"):
             self.assertEqual(pool.read_front_matter(self.file("u.md", text)), {}, repr(text))
         self.assertEqual(pool.read_front_matter(self.home / "missing.md"), {})
         self.assertEqual(pool.read_front_matter(self.file("w.md", "---\r\nstatus: done\r\n---\r\n")), {"status": "done"})
         os.symlink(path, self.home / "link.md")
         self.assertEqual(pool.read_front_matter(self.home / "link.md"), {}, "a symlink is not read")
+
+    def test_front_matter_finds_the_deadline_of_a_task_file_larger_than_8_kib(self):
+        body = "Long task instructions. " * 1000           # ~24 KiB, well over 8192 bytes
+        path = self.file("big.md", f"---\nid: task-big\ndeadline: 2026-01-15T09:00:00Z\n---\n\n{body}\n")
+        self.assertGreater(os.path.getsize(path), 8192)
+        self.assertEqual(pool.read_front_matter(path), {"id": "task-big", "deadline": "2026-01-15T09:00:00Z"})
 
 
 class InspectTests(PoolTestCase):
@@ -78,8 +91,8 @@ class InspectTests(PoolTestCase):
         self.assertEqual((view["usable"], view["state"], view["waiting"], view["claimed"]), (True, "ok", 0, 0))
         self.assertLess(view["heartbeat_age"], 5)
 
-    def test_the_heartbeat_is_good_for_3_minutes(self):
-        for age, usable in ((0, True), (179, True), (180, True), (181, False), (3600, False)):
+    def test_the_heartbeat_is_good_for_5_minutes(self):
+        for age, usable in ((0, True), (299, True), (300, True), (301, False), (3600, False)):
             self.alive("muse-1", age=age)
             self.assertEqual(self.view()["usable"], usable, age)
         self.assertEqual(self.view()["why_not"], "no heartbeat for 60m")
@@ -115,6 +128,33 @@ class InspectTests(PoolTestCase):
         self.assertEqual(view["why_not"], "its queue folders are missing (run: muse-task init muse-1)")
         self.assertEqual((view["waiting"], view["claimed"]), (None, None))
 
+    def test_ignored_wakes_passes_over_a_worker_whose_agent_did_not_start(self):
+        worker = self.worker("muse-1")
+        self.alive("muse-1")
+        self.assertEqual(pool.ignored_wakes(worker), 0)
+        folder = self.put_task("muse-1", "task-one", where="claimed")
+
+        # One unanswered wake may still be starting: usable.
+        write_runs(folder, [(NOW, "woken")])
+        self.assertEqual(pool.ignored_wakes(worker), 0)
+        self.assertTrue(self.view()["usable"])
+
+        # Two unanswered wakes: passed over.
+        write_runs(folder, [(NOW, "woken"), (NOW + timedelta(minutes=3), "woken")])
+        self.assertEqual(pool.ignored_wakes(worker), 2)
+        view = self.view()
+        self.assertEqual((view["usable"], view["why_not"]), (False, "its agent did not start after 2 wakes"))
+
+        # Three unanswered wakes: reports 3.
+        write_runs(folder, [(NOW, "woken"), (NOW + timedelta(minutes=3), "woken"), (NOW + timedelta(minutes=9), "woken")])
+        self.assertEqual(pool.ignored_wakes(worker), 3)
+        self.assertEqual(self.view()["why_not"], "its agent did not start after 3 wakes")
+
+        # Once the agent starts, ignored_wakes drops back to 0.
+        write_runs(folder, [(NOW, "woken"), (NOW + timedelta(minutes=3), "woken"), (NOW + timedelta(minutes=4), "started")])
+        self.assertEqual(pool.ignored_wakes(worker), 0)
+        self.assertTrue(self.view()["usable"])
+
     def test_the_queue_counts_gate_task_folders_only(self):
         self.put_task("muse-1", "task-a")
         self.put_task("muse-1", "task-b")
@@ -123,16 +163,6 @@ class InspectTests(PoolTestCase):
         (self.worker("muse-1").root / "inbox" / "Not_An_Id").mkdir()
         self.alive("muse-1")
         self.assertEqual((self.view()["waiting"], self.view()["claimed"]), (2, 1))
-
-    def test_the_queue_counts_shell_task_files_only(self):
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        worker = self.make_queue("legacy")
-        for name in ("task-a.md", "task-b.md", "task-b.result.md", "notes.txt", "Bad_Name.md"):
-            (worker.root / "inbox" / name).write_text("x")
-        (worker.root / "claimed" / "task-c.md").write_text("x")
-        self.alive("legacy")
-        view = pool.inspect(worker)
-        self.assertEqual((view["waiting"], view["claimed"], view["kind"]), (2, 1, "shell"))
 
 
 class AllowanceTests(PoolTestCase):
@@ -156,29 +186,31 @@ class AllowanceTests(PoolTestCase):
             self.assertEqual(self.judge()[0], kind, value)
         self.assertEqual(self.judge(), ("bad", "250% of the weekly allowance is used"))
 
-    def test_a_report_is_good_for_10_minutes(self):
-        for age, kind in ((0, "good"), (599, "good"), (600, "good"), (601, "bad"), (7200, "bad")):
+    def test_an_old_report_counts_as_none_and_does_not_block_the_only_worker(self):
+        for age, kind in ((0, "good"), (599, "good"), (600, "good"), (601, "none"), (7200, "none")):
             self.report("muse-1", age=age)
             self.assertEqual(self.judge()[0], kind, age)
-        self.assertEqual(self.judge(), ("bad", "the allowance report is 2h old"))
+        self.assertEqual(self.judge(), ("none", "the allowance report is 2h old"))
+        self.alive("muse-1")
+        view = pool.decide([pool.inspect(self.worker("muse-1"))])[0]
+        self.assertTrue(view["eligible"])
+        self.assertIn("2h old", view["reason"])
 
-    def test_a_failed_check_is_not_good_and_its_error_is_cleaned(self):
-        self.report("muse-1", ok=False, error="subscription-status failed", weekly_used_percent=None)
-        self.assertEqual(self.judge(), ("bad", "the allowance check failed: subscription-status failed"))
+    def test_a_failed_or_missing_percentage_report_counts_as_none_and_is_cleaned(self):
+        self.report("muse-1", ok=False, error="the allowance text could not be read", weekly_used_percent=None)
+        self.assertEqual(self.judge(), ("none", "the allowance text could not be read"))
         self.report("muse-1", ok=False, error="line one\nline two\x1b[31m " + "x" * 300)
         kind, note = self.judge()
-        self.assertEqual(kind, "bad")
+        self.assertEqual(kind, "none")
         self.assertNotIn("\n", note)
         self.assertNotIn("\x1b", note)
         self.assertLess(len(note), 160)
         self.report("muse-1", ok=False, error=None, weekly_used_percent=None)
-        self.assertEqual(self.judge(), ("bad", "the allowance check failed"))
-
-    def test_a_true_report_without_a_percentage_is_not_good(self):
+        self.assertEqual(self.judge(), ("none", "the allowance report has no weekly percentage"))
         self.report("muse-1", weekly_used_percent=None)
-        self.assertEqual(self.judge(), ("bad", "the allowance report has no weekly percentage"))
+        self.assertEqual(self.judge(), ("none", "the allowance report has no weekly percentage"))
 
-    def test_a_report_that_is_wrong_is_bad_and_says_what_is_wrong(self):
+    def test_a_malformed_or_symlinked_report_counts_as_none_and_does_not_block_the_only_worker(self):
         good = {"checked_at": config.iso(), "weekly_used_percent": 30, "weekly_resets_at": None, "extra_used_percent": None,
                 "ok": True, "error": None, "worker": "muse-1"}
         cases = {
@@ -195,17 +227,19 @@ class AllowanceTests(PoolTestCase):
             "a bad reset": (json.dumps({**good, "weekly_resets_at": "soon"}), "weekly_resets_at"),
             "too long": (json.dumps(good) + " " * 5000, "too long"),
         }
+        self.alive("muse-1")
         for label, (text, word) in cases.items():
             with self.subTest(label):
                 (self.root / "status.json").write_text(text)
                 kind, note = self.judge()
-                self.assertEqual(kind, "bad")
+                self.assertEqual(kind, "none")
                 self.assertIn(word, note)
+                self.assertTrue(pool.decide([pool.inspect(self.worker("muse-1"))])[0]["eligible"])
 
-    def test_a_symlinked_report_is_not_read(self):
+        (self.root / "status.json").unlink()
         victim = self.file("victim.json", json.dumps({"checked_at": config.iso(), "ok": True, "weekly_used_percent": 1}))
         os.symlink(victim, self.root / "status.json")
-        self.assertEqual(self.judge()[0], "bad")
+        self.assertEqual(self.judge()[0], "none")
 
     def test_the_reset_time_is_kept_for_display(self):
         self.report("muse-1", weekly_resets_at="2026-01-18T00:00:00Z")
@@ -228,18 +262,19 @@ class DecideAndPickTests(PoolTestCase):
             self.ready(name)
         self.assertEqual(self.eligible(), ["muse-1", "muse-2", "muse-3"])
 
-    def test_a_worker_with_no_report_waits_while_one_with_a_good_report_can_take_the_task(self):
+    def test_a_worker_with_no_report_or_old_report_waits_while_one_with_a_good_report_can_take_the_task(self):
         self.ready("muse-1")
         self.alive("muse-2")
+        self.ready("muse-3", age=pool.STATUS_MAX + 60)
         views = self.views()
         self.assertEqual([view["eligible"] for view in views], [True, False, False])
         self.assertIn("a worker that reports one can take the task", views[1]["reason"])
+        self.assertIn("a worker that reports one can take the task", views[2]["reason"])
 
-    def test_a_worker_with_no_report_is_used_when_no_worker_with_a_report_can_take_the_task(self):
+    def test_a_worker_with_no_report_or_old_report_is_used_when_no_reporting_worker_can(self):
         self.ready("muse-1", weekly_used_percent=96)
         self.alive("muse-2")
-        self.assertEqual(self.eligible(), ["muse-2"])
-        self.alive("muse-3")
+        self.ready("muse-3", age=pool.STATUS_MAX + 60)
         self.assertEqual(self.eligible(), ["muse-2", "muse-3"])
 
     def test_a_good_report_on_a_worker_that_is_not_running_does_not_hold_the_others_back(self):
@@ -248,23 +283,21 @@ class DecideAndPickTests(PoolTestCase):
         self.alive("muse-2")
         self.assertEqual(self.eligible(), ["muse-2"])
 
-    def test_a_stopped_worker_and_a_worker_with_a_bad_report_are_not_eligible_and_say_why(self):
+    def test_a_stopped_worker_and_a_worker_over_95_percent_are_not_eligible_and_say_why(self):
         self.ready("muse-1")
         (self.worker("muse-1").root / "STOP").write_text("")
-        self.ready("muse-2", ok=False, error="check failed", weekly_used_percent=None)
-        self.ready("muse-3", weekly_used_percent=99)
+        self.ready("muse-2", weekly_used_percent=99)
+        self.ready("muse-3")
         views = self.views()
-        self.assertEqual(self.eligible(), [])
-        self.assertEqual([view["reason"] for view in views],
-                         ["stopped (its STOP file is there)", "the allowance check failed: check failed",
-                          "99% of the weekly allowance is used"])
+        self.assertEqual(self.eligible(), ["muse-3"])
+        self.assertEqual(views[0]["reason"], "stopped (its STOP file is there)")
+        self.assertEqual(views[1]["reason"], "99% of the weekly allowance is used")
 
     def test_pick_goes_round_in_the_order_of_the_settings_file(self):
         for name in ("muse-1", "muse-2", "muse-3"):
             self.ready(name)
         views = self.views()
-        order = []
-        last = None
+        order, last = [], None
         for _ in range(7):
             last = pool.pick(views, last)["name"]
             order.append(last)
@@ -308,7 +341,7 @@ class SubmitGateTests(PoolTestCase):
 
     def submit(self, text="Make the thing.\n", **more):
         more.setdefault("worker_name", "muse-1")
-        if "now" in more:                       # the workers polled at the time the caller says it is
+        if "now" in more:
             for name in ("muse-1", "muse-2", "muse-3"):
                 self.ready(name, at=more["now"])
         return pool.submit(config.load_settings(), text, **more)
@@ -335,18 +368,17 @@ class SubmitGateTests(PoolTestCase):
         for source in inputs:
             self.assertTrue(os.path.exists(source), "inputs are copied, never moved")
 
-    def test_the_task_file_holds_the_front_matter_the_instructions_and_the_allowance_request(self):
+    def test_the_gate_task_file_holds_front_matter_and_instructions_without_mail_allowance_request(self):
         done = self.submit("First line.\n\nSecond line.\n\n\n", now=NOW, title='He said "hi" ✓', created_by="a-script")
         self.assertEqual(self.task_text(done), "\n".join([
             "---", f"id: {done['id']}", "created_by: a-script", "created_at: 2026-01-15T05:11:02Z",
-            "deadline: 2026-01-15T07:11:02Z", 'title: "He said \\"hi\\" ✓"', "---", "", "First line.", "", "Second line.", "",
-            allowance.REQUEST, ""]))
+            "deadline: 2026-01-15T07:11:02Z", 'title: "He said \\"hi\\" ✓"', "---", "", "First line.", "", "Second line.", ""]))
 
     def test_no_title_means_no_title_line_and_instructions_get_a_final_newline(self):
         done = self.submit("no newline at the end", now=NOW)
         text = self.task_text(done)
         self.assertNotIn("title:", text)
-        self.assertTrue(text.endswith("---\n\nno newline at the end\n\n" + allowance.REQUEST + "\n"))
+        self.assertTrue(text.endswith("---\n\nno newline at the end\n"))
 
     def test_modes_are_private(self):
         done = self.submit(inputs=[str(self.file("a/b.txt"))])
@@ -358,9 +390,12 @@ class SubmitGateTests(PoolTestCase):
     def test_the_gate_can_serve_what_submit_made(self):
         data = os.urandom(3000) * 400
         done = self.submit(inputs=[str(self.file("big.bin", data)), str(self.file("d/x y.txt", b"spaces"))], title="Round trip")
-        run = self.gate(f"claim {done['id']}", worker="muse-1")
+        with mock.patch.object(gate, "WATCH_SECONDS", 0):
+            watch = self.gate("watch", worker="muse-1")
+        self.assertEqual(watch.lines[0], "wake")
+        run = self.gate(f"claim {done['id']} 1", worker="muse-1")
         self.assertEqual(run.code, 0, run.err)
-        self.assertIn(f"big.bin\t{len(data)}\t{hashlib.sha256(data).hexdigest()}", run.lines)
+        self.assertIn(f"big.bin\t{len(data)} bytes\tsha256 {hashlib.sha256(data).hexdigest()}", run.lines)
         self.assertEqual(self.gate(f"get {done['id']} big.bin", worker="muse-1").out, data)
 
     def test_ids_are_made_up_in_a_known_shape_and_do_not_repeat(self):
@@ -548,72 +583,6 @@ class SubmitGateTests(PoolTestCase):
             self.submit(worker_name="muse-1")
 
 
-class SubmitShellTests(PoolTestCase):
-    def setUp(self):
-        super().setUp()
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"}, "muse-2")
-        self.worker_one = self.make_queue("legacy")
-        self.alive("legacy")
-        self.make_queue("muse-2")
-
-    def submit(self, text="Make the thing.\n", **more):
-        more.setdefault("worker_name", "legacy")
-        if "now" in more:
-            self.alive("legacy", at=more["now"])
-        return pool.submit(config.load_settings(), text, **more)
-
-    def test_a_task_is_one_file_with_the_charter_s_front_matter_and_the_files_are_in_their_own_folders(self):
-        inputs = [str(self.file("one.txt", b"1")), str(self.file("folder/two.bin", b"\x02"))]
-        done = self.submit("Do the thing.\n", inputs=[inputs[0], str(self.home / "folder")], title="Shell task", now=NOW)
-        task_id = done["id"]
-        self.assertEqual(done["worker"], "legacy")
-        text = (self.worker_one.root / "inbox" / f"{task_id}.md").read_text()
-        read, write = f"~/legacy-files/in/{task_id}", f"~/legacy-files/out/{task_id}"
-        self.assertEqual(text, "\n".join([
-            "---", f"id: {task_id}", "created_by: muse-task", "created_at: 2026-01-15T05:11:02Z", "deadline: 2026-01-15T07:11:02Z",
-            "allowed_actions: [read_mac, write_mac]", "read_paths:", f"  - {read}", "write_paths:", f"  - {write}", "---", "",
-            "# Shell task", "", f"The task's input files are in {read} and its output files go in {write}.", "", "Do the thing.", "",
-            allowance.REQUEST, ""]))
-        files = self.worker_one.files
-        self.assertEqual((files / "in" / task_id / "one.txt").read_bytes(), b"1")
-        self.assertEqual((files / "in" / task_id / "folder" / "two.bin").read_bytes(), b"\x02")
-        self.assertTrue((files / "out" / task_id).is_dir())
-        self.assertEqual(os.listdir(self.worker_one.root / "tmp"), [])
-        for source in inputs:
-            self.assertTrue(os.path.exists(source))
-
-    def test_a_task_without_a_title_has_no_heading_and_nothing_but_the_documented_keys(self):
-        done = self.submit(now=NOW)
-        text = (self.worker_one.root / "inbox" / f"{done['id']}.md").read_text()
-        self.assertNotIn("# ", text)
-        keys_in_front = [line.split(":")[0] for line in text.split("---")[1].strip().splitlines() if not line.startswith(" ")]
-        self.assertEqual(keys_in_front, ["id", "created_by", "created_at", "deadline", "allowed_actions", "read_paths", "write_paths"])
-
-    def test_a_shell_worker_with_no_report_takes_a_task_in_turn_only_when_no_reporting_worker_can(self):
-        self.ready("muse-2")
-        self.assertEqual(self.submit(worker_name="auto")["worker"], "muse-2")
-        self.assertEqual(self.submit(worker_name="auto")["worker"], "muse-2")
-        self.alive("muse-2", state="stopped")
-        self.assertEqual(self.submit(worker_name="auto")["worker"], "legacy")
-
-    def test_a_copy_that_fails_removes_the_file_and_the_folders_it_made(self):
-        with mock.patch.object(pool, "copy_file", side_effect=OSError(28, "No space left on device")):
-            with self.assertRaises(OSError):
-                self.submit(inputs=[str(self.file("one", b"1"))])
-        self.assertEqual(os.listdir(self.worker_one.root / "inbox"), [])
-        self.assertEqual(os.listdir(self.worker_one.root / "tmp"), [])
-        self.assertEqual(os.listdir(self.worker_one.files / "in"), [])
-        self.assertEqual(os.listdir(self.worker_one.files / "out"), [])
-
-    def test_an_id_with_files_left_over_is_not_reused(self):
-        (self.worker_one.files / "in" / "task-old").mkdir()
-        with self.assertRaisesRegex(paths.Refused, "exists already"):
-            self.submit(task_id="task-old")
-        (self.worker_one.root / "done" / "task-done.result.md").write_text("x")
-        with self.assertRaisesRegex(paths.Refused, "exists already"):
-            self.submit(task_id="task-done")
-
-
 class TaskStateTests(PoolTestCase):
     def setUp(self):
         super().setUp()
@@ -621,28 +590,79 @@ class TaskStateTests(PoolTestCase):
         self.workers = config.load_settings()
         self.root = self.worker("muse-2").root
 
-    def info(self, task_id="task-one"):
-        return pool.task_info(self.workers, task_id)
+    def info(self, task_id="task-one", now=NOW):
+        return pool.task_info(self.workers, task_id, now=now)
+
+    def wake_and_claim(self, task_id="task-one"):
+        with mock.patch.object(gate, "WATCH_SECONDS", 0):
+            self.assertEqual(self.gate("watch").lines[0], "wake")
+        self.assertEqual(self.gate(f"claim {task_id} 1").code, 0)
 
     def test_a_gate_task_is_waiting_then_claimed_then_what_it_ended_with(self):
+        self.alive("muse-2", at=NOW)
         self.put_task("muse-2", "task-one", text="---\nid: task-one\ndeadline: 2026-01-15T07:00:00Z\n---\nx\n")
         self.assertEqual(self.info(), {"id": "task-one", "worker": "muse-2", "kind": "gate", "state": "waiting",
-                                       "deadline": "2026-01-15T07:00:00Z", "timed_out": False})
-        self.gate("claim task-one")
+                                       "deadline": "2026-01-15T07:00:00Z", "timed_out": False, "runs": 0})
+        with mock.patch.object(config, "now_utc", return_value=NOW), mock.patch.object(time, "time", return_value=NOW.timestamp()):
+            self.wake_and_claim("task-one")
         info = self.info()
-        self.assertEqual((info["state"], info["cancel_requested"]), ("claimed", False))
+        self.assertEqual((info["state"], info["runs"], info["cancel_requested"]), ("claimed", 1, False))
         self.assertLess(info["age"], 5)
         (self.root / "claimed" / "task-one" / "cancel").write_text("")
         self.assertTrue(self.info()["cancel_requested"])
         self.gate("finish task-one blocked", b"needs approval")
-        self.assertEqual(self.info()["state"], "blocked")
+        info = self.info()
+        self.assertEqual((info["state"], info["runs"]), ("blocked", 1))
 
     def test_every_status_a_gate_task_can_end_with(self):
-        for status in config.STATUSES:
+        for status in gate.AGENT_STATUSES:
             with self.subTest(status=status):
                 self.put_task("muse-2", f"task-{status}", where="claimed")
                 self.gate(f"finish task-{status} {status}", b"r")
                 self.assertEqual(self.info(f"task-{status}")["state"], status)
+        for status in ("expired", "invalid"):
+            with self.subTest(status=status):
+                self.put_task("muse-2", f"task-{status}", where="claimed")
+                runs.end(self.root, "claimed", f"task-{status}", status, "ended by gate")
+                self.assertEqual(self.info(f"task-{status}")["state"], status)
+
+    def test_task_info_settles_expired_tasks_by_itself(self):
+        self.put_task("muse-2", "task-exp", text="---\nid: task-exp\ndeadline: 2026-01-15T06:00:00Z\n---\nx\n")
+        self.assertEqual(self.info("task-exp", now=NOW)["state"], "waiting")
+        self.assertEqual(self.info("task-exp", now=NOW + timedelta(hours=2))["state"], "expired")
+
+    def test_notes_for_a_quiet_hook_and_for_an_agent_that_does_not_start(self):
+        self.put_task("muse-2", "task-one", where="inbox")
+        # No heartbeat at all.
+        notes = self.info(now=NOW).get("notes", [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("muse-2 has no heartbeat", notes[0])
+        self.assertIn("muse-task cancel", notes[0])
+
+        # Stale heartbeat (> ALIVE_MAX = 5 minutes).
+        self.alive("muse-2", age=360, at=NOW)
+        notes = self.info(now=NOW).get("notes", [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("muse-2 has had no heartbeat for 6m", notes[0])
+
+        # Fresh heartbeat (at or under ALIVE_MAX): no note.
+        for age in (0, pool.ALIVE_MAX):
+            self.alive("muse-2", age=age, at=NOW)
+            self.assertNotIn("notes", self.info(now=NOW), age)
+
+        # Agent did not start after 2 wakes (while hook heartbeat is fresh).
+        folder = self.put_task("muse-2", "task-stuck", where="claimed")
+        write_runs(folder, [(NOW - timedelta(minutes=4), "woken"), (NOW - timedelta(minutes=1), "woken")])
+        self.alive("muse-2", age=10, at=NOW)
+        notes = self.info("task-stuck", now=NOW).get("notes", [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("muse-2's agent did not start after 2 wakes", notes[0])
+        self.assertIn("muse-task cancel", notes[0])
+
+        # Ended tasks get no note even when the hook is quiet.
+        self.alive("muse-2", age=3600, at=NOW)
+        self.gate("finish task-stuck done", b"r")
+        self.assertNotIn("notes", self.info("task-stuck", now=NOW))
 
     def test_a_status_the_place_does_not_allow_is_not_believed(self):
         for place, word, expected in (("done", "failed", "done"), ("failed", "done", "failed"), ("done", "weird", "done"),
@@ -652,7 +672,6 @@ class TaskStateTests(PoolTestCase):
                 if word is not None:
                     (folder / "status").write_text(word + "\n")
                 self.assertEqual(self.info("task-x")["state"], expected)
-                import shutil
                 shutil.rmtree(folder)
 
     def test_an_unknown_task_and_a_bad_id(self):
@@ -661,76 +680,92 @@ class TaskStateTests(PoolTestCase):
         with self.assertRaisesRegex(paths.Refused, "not a task id"):
             self.info("Bad Id")
 
-    def test_a_shell_task_is_found_by_its_file_and_ends_with_the_status_in_its_result(self):
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        worker = self.make_queue("legacy")
-        self.workers = config.load_settings()
-        (worker.root / "inbox" / "task-one.md").write_text("---\nid: task-one\ndeadline: 2026-01-15T07:00:00Z\n---\nx\n")
-        self.assertEqual((self.info()["state"], self.info()["deadline"]), ("waiting", "2026-01-15T07:00:00Z"))
-        os.rename(worker.root / "inbox" / "task-one.md", worker.root / "claimed" / "task-one.md")
-        self.assertEqual(self.info()["state"], "claimed")
-        (worker.root / "claimed" / "task-one.cancel").write_text("")
-        self.assertTrue(self.info()["cancel_requested"])
-        (worker.root / "done" / "task-one.result.md").write_text("---\nid: task-one\nstatus: blocked\n---\nneeds approval\n")
-        os.rename(worker.root / "claimed" / "task-one.md", worker.root / "done" / "task-one.md")
-        self.assertEqual(self.info()["state"], "blocked")
-        # a result that disagrees with the place, or none at all
-        os.rename(worker.root / "done" / "task-one.md", worker.root / "failed" / "task-one.md")
-        os.rename(worker.root / "done" / "task-one.result.md", worker.root / "failed" / "task-one.result.md")
-        self.assertEqual(self.info()["state"], "failed", "blocked is not a status of failed/")
-        (worker.root / "failed" / "task-one.result.md").write_text("---\nstatus: expired\n---\n")
-        self.assertEqual(self.info()["state"], "expired")
-        (worker.root / "failed" / "task-one.result.md").unlink()
-        self.assertEqual(self.info()["state"], "failed")
-
 
 class WaitTests(PoolTestCase):
     def setUp(self):
         super().setUp()
         self.pool_of("muse-2")
         self.workers = config.load_settings()
+        self.root = self.worker("muse-2").root
         self.put_task("muse-2", "task-one", text="---\nid: task-one\ndeadline: 2026-01-15T05:11:12Z\n---\nx\n")
 
     def test_an_ended_task_returns_at_once(self):
-        self.gate("claim task-one")
+        with mock.patch.object(gate, "WATCH_SECONDS", 0), mock.patch.object(time, "time", return_value=NOW.timestamp()):
+            self.gate("watch")
+        self.gate("claim task-one 1")
         self.gate("finish task-one done", b"r")
         clock = Clock()
         info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
         self.assertEqual((info["state"], info["timed_out"], clock.sleeps), ("done", False, []))
 
     def test_it_looks_every_2_seconds_until_the_task_ends(self):
-        steps = {1: lambda: self.gate("claim task-one"), 3: lambda: self.gate("finish task-one blocked", b"r")}
+        def wake_claim():
+            with mock.patch.object(gate, "WATCH_SECONDS", 0), mock.patch.object(time, "time", return_value=NOW.timestamp()):
+                self.gate("watch")
+            self.gate("claim task-one 1")
+
+        steps = {1: wake_claim, 3: lambda: self.gate("finish task-one blocked", b"r")}
         clock = Clock(on_sleep=lambda count: steps[count]() if count in steps else None)
-        info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock, timeout=100)
+        with mock.patch.object(config, "now_utc", return_value=NOW):
+            info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock, timeout=100)
         self.assertEqual((info["state"], clock.sleeps), ("blocked", [2, 2, 2]))
 
     def test_a_timeout_ends_the_wait_with_the_task_as_it_stands(self):
         clock = Clock()
-        info = pool.wait(self.workers, "task-one", timeout=5, sleep=clock.sleep, clock=clock)
+        with mock.patch.object(config, "now_utc", return_value=NOW):
+            info = pool.wait(self.workers, "task-one", timeout=5, sleep=clock.sleep, clock=clock)
         self.assertEqual((info["state"], info["timed_out"], clock.sleeps), ("waiting", True, [2, 2, 1]))
         clock = Clock()
-        info = pool.wait(self.workers, "task-one", timeout=0, sleep=clock.sleep, clock=clock)
+        with mock.patch.object(config, "now_utc", return_value=NOW):
+            info = pool.wait(self.workers, "task-one", timeout=0, sleep=clock.sleep, clock=clock)
         self.assertEqual((info["timed_out"], clock.sleeps), (True, []))
 
-    def test_without_a_timeout_it_waits_until_a_minute_past_the_deadline(self):
+    def test_without_a_timeout_it_waits_for_deadline_plus_last_run_and_grace(self):
         clock = Clock()
-        with mock.patch.object(config, "now_utc", return_value=config.parse_iso("2026-01-15T05:11:02Z")):
+        with mock.patch.object(config, "now_utc", return_value=NOW):
             info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
         self.assertTrue(info["timed_out"])
-        self.assertEqual(sum(clock.sleeps), 70, "10 s to the deadline and 60 s of grace")
+        # 10 s to deadline + START_LIMIT (180) + RUN_OVER (660) + GRACE (60) = 910 s
+        self.assertEqual(sum(clock.sleeps), 10 + runs.START_LIMIT + runs.RUN_OVER + pool.GRACE)
+
+    def test_without_a_timeout_wait_settles_an_expired_task_on_its_own(self):
+        clock = Clock()
+        with mock.patch.object(config, "now_utc", side_effect=lambda: NOW + timedelta(seconds=clock())):
+            info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
+        self.assertEqual((info["state"], info["timed_out"]), ("expired", False))
+        self.assertEqual(sum(clock.sleeps), 10)
 
     def test_without_a_timeout_or_a_deadline_it_waits_2_hours(self):
-        (self.worker("muse-2").root / "inbox" / "task-one" / "task.md").write_text("no front matter\n")
+        (self.root / "inbox" / "task-one" / "task.md").write_text("no front matter\n")
         clock = Clock()
         info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
         self.assertTrue(info["timed_out"])
         self.assertEqual(sum(clock.sleeps), 7200)
 
-    def test_a_deadline_long_gone_still_gets_the_minute_of_grace(self):
+    def test_wait_tells_the_quiet_hook_note_once_even_as_the_age_grows(self):
+        self.alive("muse-2", age=360, at=NOW)
+        told, clock = [], Clock()
+        with mock.patch.object(config, "now_utc", side_effect=lambda: NOW + timedelta(seconds=clock())):
+            # Use a task with no deadline so it doesn't settle while waiting.
+            (self.root / "inbox" / "task-one" / "task.md").write_text("---\nid: task-one\n---\nx\n")
+            info = pool.wait(self.workers, "task-one", timeout=180, sleep=clock.sleep, clock=clock, on_note=told.append)
+        self.assertTrue(info["timed_out"])
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("muse-2 has had no heartbeat for 6m", told[0])
+        self.assertIn("muse-2 has had no heartbeat for 9m", info["notes"][0])
+
+    def test_wait_gives_no_heartbeat_note_while_fresh_and_tells_once_if_it_goes_stale(self):
+        (self.root / "inbox" / "task-one" / "task.md").write_text("---\nid: task-one\n---\nx\n")
+        self.alive("muse-2", age=0, at=NOW)
+        told, clock = [], Clock()
+        with mock.patch.object(config, "now_utc", side_effect=lambda: NOW + timedelta(seconds=clock())):
+            info = pool.wait(self.workers, "task-one", timeout=100, sleep=clock.sleep, clock=clock, on_note=told.append)
+        self.assertEqual((info["timed_out"], told, info.get("notes")), (True, [], None))
         clock = Clock()
-        with mock.patch.object(config, "now_utc", return_value=config.parse_iso("2026-12-20T00:00:00Z")):
-            pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
-        self.assertEqual(sum(clock.sleeps), 60)
+        with mock.patch.object(config, "now_utc", side_effect=lambda: NOW + timedelta(seconds=clock())):
+            info = pool.wait(self.workers, "task-one", timeout=400, sleep=clock.sleep, clock=clock, on_note=told.append)
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("muse-2 has had no heartbeat for 5m", told[0])
 
     def test_an_unknown_task_is_an_error(self):
         with self.assertRaises(pool.NotFound):
@@ -749,7 +784,10 @@ class FetchTests(PoolTestCase):
         self.put_task("muse-2", task_id, where="claimed")
         for relative, data in (outputs if outputs is not None else {"video.mp4": b"V" * 10, "notes/a.txt": b"a"}).items():
             self.assertEqual(self.gate(f"put {task_id} {relative}", data).code, 0)
-        self.gate(f"finish {task_id} {status}", b"The result.\n")
+        if status in gate.AGENT_STATUSES:
+            self.gate(f"finish {task_id} {status}", b"The result.\n")
+        else:
+            runs.end(self.root, "claimed", task_id, status, "ended by gate")
 
     def fetch(self, task_id="task-one", to=None):
         return pool.fetch(self.workers, task_id, str(to or self.dest))
@@ -807,24 +845,6 @@ class FetchTests(PoolTestCase):
         self.assertFalse(done["result"])
         self.assertFalse((self.dest / "result.md").exists())
 
-    def test_a_shell_task_has_its_result_beside_the_task_file_and_its_files_in_the_out_folder(self):
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        worker = self.make_queue("legacy")
-        self.workers = config.load_settings()
-        (worker.root / "done" / "task-two.md").write_text("---\nid: task-two\n---\n")
-        (worker.root / "done" / "task-two.result.md").write_text("---\nstatus: done\n---\nShell result\n")
-        (worker.files / "out" / "task-two").mkdir()
-        (worker.files / "out" / "task-two" / "clip.mp4").write_bytes(b"clip")
-        done = self.fetch("task-two")
-        self.assertEqual((done["state"], done["files"]), ("done", 1))
-        self.assertIn("Shell result", (self.dest / "result.md").read_text())
-        self.assertEqual((self.dest / "out" / "clip.mp4").read_bytes(), b"clip")
-        other = self.home / "second"
-        os.symlink(self.home, worker.files / "out" / "task-two" / "planted")
-        with self.assertRaisesRegex(paths.Refused, "symlink"):
-            self.fetch("task-two", to=other)
-        self.assertFalse(other.exists())
-
 
 class CancelTests(PoolTestCase):
     def setUp(self):
@@ -839,14 +859,36 @@ class CancelTests(PoolTestCase):
         self.assertEqual((done["was"], done["result"], done["worker"]), ("waiting", "removed", "muse-2"))
         self.assertEqual(os.listdir(self.root / "inbox"), [])
         self.assertEqual(os.listdir(self.root / "tmp"), [], "nothing is left to clean up")
-        self.assertEqual(self.gate("claim task-one").code, 2)
+        self.assertEqual(self.gate("claim task-one 1").code, 2)
 
-    def test_a_claimed_gate_task_gets_a_cancel_marker_that_touch_shows_and_finish_removes(self):
-        self.put_task("muse-2", "task-one", where="claimed")
+    def test_a_claimed_task_not_yet_started_or_whose_run_is_over_is_cancelled_at_once(self):
+        # Woken, not started yet.
+        folder = self.put_task("muse-2", "task-woken", where="claimed")
+        write_runs(folder, [(config.now_utc(), "woken")])
+        done = pool.cancel(self.workers, "task-woken")
+        self.assertEqual((done["was"], done["result"]), ("claimed", "cancelled"))
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.root / "done" / "task-woken" / "status").read_text(), "cancelled\n")
+
+        # Started long ago and quiet (run is over).
+        folder = self.put_task("muse-2", "task-over", where="claimed")
+        old = config.now_utc() - timedelta(seconds=runs.RUN_OVER + 200)
+        write_runs(folder, [(old, "woken"), (old, "started")])
+        os.utime(folder / "task.md", (old.timestamp(), old.timestamp()))
+        done = pool.cancel(self.workers, "task-over")
+        self.assertEqual((done["was"], done["result"]), ("claimed", "cancelled"))
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.root / "done" / "task-over" / "status").read_text(), "cancelled\n")
+
+    def test_a_claimed_working_task_gets_a_cancel_marker_that_touch_and_put_show(self):
+        folder = self.put_task("muse-2", "task-one", where="claimed")
+        now = config.now_utc()
+        write_runs(folder, [(now, "woken"), (now, "started")])
         done = pool.cancel(self.workers, "task-one")
         self.assertEqual((done["was"], done["result"]), ("claimed", "cancel requested"))
-        self.assertTrue((self.root / "claimed" / "task-one" / "cancel").is_file())
+        self.assertTrue((folder / "cancel").is_file())
         self.assertEqual(self.gate("touch task-one").lines, ["cancel=yes"])
+        self.assertIn("cancel=yes", self.gate("put task-one a.txt", b"x").text)
         self.gate("finish task-one cancelled", b"stopped")
         self.assertFalse((self.root / "done" / "task-one" / "cancel").exists())
         self.assertEqual(pool.task_info(self.workers, "task-one")["state"], "cancelled")
@@ -864,13 +906,15 @@ class CancelTests(PoolTestCase):
     def test_a_worker_that_claims_at_the_same_moment_is_handled(self):
         self.put_task("muse-2", "task-one", inputs={"a": b"1"})
         real_locate = pool.locate
-        first = real_locate(self.workers, "task-one")           # the task, as it was in the inbox
+        first = real_locate(self.workers, "task-one")
         calls = []
 
         def stale_then_real(workers, task_id):
             calls.append(task_id)
             if len(calls) == 1:
-                self.gate("claim task-one")                        # the worker gets there between the look and the rename
+                with mock.patch.object(gate, "WATCH_SECONDS", 0):
+                    self.gate("watch")
+                self.gate("claim task-one 1")
                 return first
             return real_locate(workers, task_id)
 
@@ -878,25 +922,6 @@ class CancelTests(PoolTestCase):
             done = pool.cancel(self.workers, "task-one")
         self.assertEqual((done["was"], done["result"]), ("claimed", "cancel requested"))
         self.assertTrue((self.root / "claimed" / "task-one" / "cancel").is_file())
-
-    def test_a_waiting_shell_task_is_removed_with_its_files_and_a_claimed_one_gets_a_marker(self):
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        worker = self.make_queue("legacy")
-        self.workers = config.load_settings()
-        (worker.root / "inbox" / "task-one.md").write_text("x")
-        (worker.files / "in" / "task-one").mkdir()
-        (worker.files / "in" / "task-one" / "a.txt").write_text("a")
-        (worker.files / "out" / "task-one").mkdir()
-        done = pool.cancel(self.workers, "task-one")
-        self.assertEqual((done["was"], done["result"]), ("waiting", "removed"))
-        self.assertEqual(os.listdir(worker.root / "inbox"), [])
-        self.assertEqual(os.listdir(worker.root / "tmp"), [])
-        self.assertEqual((os.listdir(worker.files / "in"), os.listdir(worker.files / "out")), ([], []))
-        (worker.root / "claimed" / "task-two.md").write_text("x")
-        done = pool.cancel(self.workers, "task-two")
-        self.assertEqual((done["was"], done["result"]), ("claimed", "cancel requested"))
-        self.assertTrue((worker.root / "claimed" / "task-two.cancel").is_file())
-        self.assertTrue((worker.root / "claimed" / "task-two.md").is_file(), "the task file stays where the worker has it")
 
 
 class InitTests(PoolTestCase):
@@ -929,34 +954,22 @@ class InitTests(PoolTestCase):
         self.assertEqual([entry["name"] for entry in data["workers"]], ["muse-1", "muse-2"])
         self.assertEqual(data["workers"][0], {"name": "muse-1", "note": "mine", "root": "~/q/one"})
 
-    def test_a_shell_worker_needs_a_root_and_gets_files_folders(self):
-        with self.assertRaisesRegex(paths.Refused, "needs a root"):
-            self.init("legacy", kind="shell")
-        self.assertFalse(config.settings_path().exists(), "a refusal changes nothing")
-        done = self.init("legacy", kind="shell", root=str(self.home / "legacy-queue"), files=str(self.home / "legacy-files"))
-        entry = json.loads(config.settings_path().read_text())["workers"][0]
-        self.assertEqual(entry, {"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files", "enabled": True})
-        self.assertTrue((self.home / "legacy-files" / "in").is_dir())
-        self.assertTrue((self.home / "legacy-files" / "out").is_dir())
-        self.assertTrue((self.home / "legacy-queue" / "inbox").is_dir())
-        self.assertEqual(done["worker"].kind, "shell")
-
     def test_what_is_given_must_agree_with_a_worker_that_is_listed(self):
-        self.init("legacy", kind="shell", root=str(self.home / "q"), files=str(self.home / "f"))
+        self.init("muse-1", kind="gate", root=str(self.home / "q"))
         before = config.settings_path().read_bytes()
-        for more in (dict(kind="gate"), dict(root=str(self.home / "other")), dict(files=str(self.home / "other-files"))):
+        for more in (dict(kind="mail"), dict(root=str(self.home / "other"))):
             with self.subTest(more=more):
                 with self.assertRaisesRegex(paths.Refused, "change the settings file"):
-                    self.init("legacy", **more)
-        self.init("legacy", kind="shell", root=str(self.home / "q"), files=str(self.home / "f"))
+                    self.init("muse-1", **more)
+        self.init("muse-1", kind="gate", root=str(self.home / "q"))
         self.assertEqual(config.settings_path().read_bytes(), before)
 
     def test_refusals_that_change_nothing(self):
         self.init("muse-1")
         before = config.settings_path().read_bytes()
-        cases = [dict(name="Muse 2"), dict(name="muse-2", root="relative/path"), dict(name="muse-2", files="~/f"),
-                 dict(name="muse-2", root=str(self.home / "muse-pool" / "muse-1")), dict(name="muse-2", root=str(self.home / "muse-pool" / "muse-1" / "inside")),
-                 dict(name="muse-2", kind="shell", root="~/nope", files=str(self.home / "muse-pool" / "muse-1"))]
+        cases = [dict(name="Muse 2"), dict(name="muse-2", kind="shell"), dict(name="muse-2", root="relative/path"),
+                 dict(name="muse-2", root=str(self.home / "muse-pool" / "muse-1")),
+                 dict(name="muse-2", root=str(self.home / "muse-pool" / "muse-1" / "inside"))]
         for case in cases:
             with self.subTest(case=case):
                 with self.assertRaises(paths.Refused):
@@ -991,16 +1004,6 @@ class InitTests(PoolTestCase):
                     self.init(key_text=text)
         self.assertFalse(config.settings_path().exists())
         self.assertFalse((self.home / "muse-pool").exists())
-
-    def test_a_shell_worker_gets_no_key_line(self):
-        with self.assertRaisesRegex(paths.Refused, "shell worker"):
-            self.init("legacy", kind="shell", root=str(self.home / "q"), key_text=fake_key())
-        self.assertFalse(config.settings_path().exists())
-        self.init("legacy", kind="shell", root=str(self.home / "q"))
-        before = config.settings_path().read_bytes()
-        with self.assertRaisesRegex(paths.Refused, "shell worker"):
-            self.init("legacy", key_text=fake_key())
-        self.assertEqual(config.settings_path().read_bytes(), before)
 
     def test_it_never_touches_the_ssh_folder(self):
         self.init(key_text=fake_key())
