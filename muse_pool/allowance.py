@@ -92,7 +92,7 @@ def month_number(word):
 
 
 def zone_offset(text):
-    """+07, -05, +0530 or +05:30 (or UTC, GMT) as a timezone; NAMED for another zone name; None for no offset."""
+    """+00, -05, +0530 or +05:30 (or UTC, GMT) as a timezone; NAMED for another zone name; None for no offset."""
     if text.upper() in ("UTC", "GMT"):
         return timezone.utc
     if text[0] not in "+-":
