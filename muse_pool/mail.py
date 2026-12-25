@@ -147,7 +147,7 @@ def subject_for(task_id, title):
 def size_note(size=None):
     shown = f" ({size / 1e6:.1f} MB)" if size else ""
     return (f"its email would be over {MAX_SEND // 1000000} MB{shown}: give large inputs to a queue worker "
-            "(kind gate or shell)")
+            "(kind gate)")
 
 
 # --- the password and the network

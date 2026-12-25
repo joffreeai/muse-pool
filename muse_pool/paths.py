@@ -9,6 +9,7 @@ Python 3.9 standard library only.
 import errno
 import hashlib
 import os
+import re
 import secrets
 import stat
 
@@ -106,6 +107,36 @@ def open_regular(path, what="file"):
         os.close(handle)
         raise Refused(f"not a regular file: {what}")
     return os.fdopen(handle, "rb")
+
+
+def read_text(path, limit):
+    """At most `limit` bytes of a regular file as text, or None when it is not there, not a regular file, or too long."""
+    try:
+        with open_regular(path, "file") as stream:
+            data = stream.read(limit + 1)
+    except (Refused, OSError):
+        return None
+    return None if len(data) > limit else data.decode("utf-8", "replace")
+
+
+def read_front_matter(path, limit=8192):
+    """{key: value} from the `key: value` lines between the first two `---` lines of a file. {} when there are none."""
+    try:
+        with open_regular(path, "file") as stream:
+            text = stream.read(limit).decode("utf-8", "replace")
+    except (Refused, OSError):
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    found = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return found
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):[ \t]*(.*)", line)
+        if match:
+            found[match.group(1)] = match.group(2).strip().strip("\"'")
+    return {}
 
 
 def files_under(folder, what="the task's files"):

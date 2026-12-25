@@ -2,7 +2,7 @@
   "workers": [
     {
       "name": "muse-1",
-      "note": "A gate worker: its SSH key can run only muse-gate. Its queue is ~/muse-pool/muse-1 unless root says otherwise."
+      "note": "A gate worker: it takes tasks from a queue on this computer, over SSH, and its key can run only muse-gate. Its queue is ~/muse-pool/muse-1 unless root says otherwise."
     },
     {
       "name": "muse-2",
@@ -26,14 +26,6 @@
       "password_command": ["security", "find-generic-password", "-s", "muse-pool-mail", "-w"],
       "auth_server": "mx.example.com",
       "note": "A Muse account reached by email: muse-task mails tasks from your verified address (sender) to its Muse Mail address (mailbox), and reads the replies from your mailbox (login and folder show their defaults). The password stays in your keychain. Its task records are in ~/muse-pool/muse-mail unless root says otherwise."
-    },
-    {
-      "name": "old-shell",
-      "kind": "shell",
-      "root": "~/muse-shell-queue",
-      "files": "~/muse-pool/old-shell-files",
-      "enabled": false,
-      "note": "A worker whose SSH key opens a shell, with a flat queue of one Markdown file per task. For a worker that already works this way."
     }
   ]
 }

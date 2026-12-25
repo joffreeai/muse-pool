@@ -1,9 +1,10 @@
 #!/usr/bin/python3
 """muse-gate <worker>: the forced command of a gate worker's SSH key.
 
-sshd starts it with the worker's name, and puts the command the worker sent in $SSH_ORIGINAL_COMMAND. It runs one of
-seven verbs inside that worker's own queue folder, or refuses. `muse_pool/gate.py` says what each verb does, and
-`docs/queue-workers.md` says how the key line is built (`muse-task init`). Python 3.9 standard library only.
+sshd starts it with the worker's name, and puts the command the worker sent in $SSH_ORIGINAL_COMMAND. It runs one of six
+verbs inside that worker's own queue folder, or refuses. A key that opens a shell gives the verb's words after the name.
+`muse_pool/gate.py` says what each verb does, and `docs/queue-workers.md` says how the key line is built (`muse-task
+init`). Python 3.9 standard library only.
 """
 import os
 import sys

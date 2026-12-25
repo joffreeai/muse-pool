@@ -5,14 +5,11 @@ that belongs to the user and never to this repository:
 
     ~/.config/muse-pool/workers.json       or the file $MUSE_POOL_CONFIG names
 
-`workers.example.json` beside this package shows its shape; `muse-task init <worker>` writes the entries. Three kinds
-of worker:
+`workers.example.json` beside this package shows its shape; `muse-task init <worker>` writes the entries. Two kinds of
+worker:
 
 - `gate`: its SSH key can run only `muse-gate`, which works inside the worker's own folder (its `root`, by default
   `~/muse-pool/<name>/`). A task is a folder there: `task.md` and the input files in `in/`.
-- `shell`: its SSH key opens a shell. Its queue is a flat folder of one Markdown file per task, and its inputs and
-  outputs are in a folder of their own (`files`, by default `~/muse-pool/<name>/`). The pool supports it for a worker
-  that already works this way; `docs/security.md` says why a gate worker is the safer choice.
 - `mail`: it has no key and no queue. `muse-task` sends each task by email from the owner's verified address (`sender`)
   to the account's Muse Mail address (`mailbox`), and reads the reply from the sender's mailbox (`mail.py`). Its `root`,
   by default `~/muse-pool/<name>/`, holds muse-task's own record of each task.
@@ -29,11 +26,11 @@ from pathlib import Path
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{2,63}")          # matched with fullmatch, never with $: $ lets a newline through
 STATUSES = ("done", "blocked", "cancelled", "failed", "expired", "invalid")
 ENDED_IN_DONE = ("done", "blocked", "cancelled")          # the other statuses end in failed/
-KINDS = ("gate", "shell", "mail")
+KINDS = ("gate", "mail")
 QUEUE_FOLDERS = ("inbox", "claimed", "done", "failed", "tmp")
 MAIL_REQUIRED = ("mailbox", "sender", "smtp", "imap", "password_command", "auth_server")
 MAIL_KEYS = MAIL_REQUIRED + ("login", "folder")             # a mail worker's settings, which no other kind may have
-WORKER_KEYS = ("name", "kind", "root", "files", "enabled", "note") + MAIL_KEYS
+WORKER_KEYS = ("name", "kind", "root", "enabled", "note") + MAIL_KEYS
 # One plain address: no display name, no space, no newline, no quote. Its parts are kept to what every server accepts.
 ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
                         r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+")
@@ -187,15 +184,7 @@ class Worker:
         if self.note is not None and not isinstance(self.note, str):
             raise SettingsError(f"{name}: note is text")
         root = data.get("root")
-        if root is None and self.kind == "shell":
-            raise SettingsError(f"{name}: a shell worker needs a root, the folder of its flat queue")
         self.root = location(root, f"{name}: root") if root is not None else Path.home() / "muse-pool" / name
-        files = data.get("files")
-        if files is not None and self.kind != "shell":
-            raise SettingsError(f"{name}: only a shell worker has files")
-        self.files = None
-        if self.kind == "shell":
-            self.files = location(files, f"{name}: files") if files is not None else Path.home() / "muse-pool" / name
         self.mailbox = self.sender = self.login = self.smtp = self.imap = None
         self.password_command = self.auth_server = self.folder = None
         given = [key for key in MAIL_KEYS if key in data]
@@ -232,10 +221,6 @@ class Worker:
                                 "backslash, % or *")
         self.folder = folder
 
-    def folders(self):
-        """Every folder this worker owns, for the check that no two workers share one."""
-        return [self.root] + ([self.files] if self.files else [])
-
 
 def load_settings(path=None):
     """The workers, in the order of the file (the round robin's order)."""
@@ -244,8 +229,8 @@ def load_settings(path=None):
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
     except FileNotFoundError:
-        raise SettingsError("there is no settings file: add a mail worker with `muse-task init <worker> --mailbox "
-                            "<Muse Mail address> --sender <your Gmail address>` (SKILL.md says how)", missing=True) from None
+        raise SettingsError("there is no settings file: `muse-task init <worker>` makes one (SKILL.md says how)",
+                            missing=True) from None
     except (OSError, ValueError) as error:
         raise SettingsError(f"the settings file cannot be read: {error.__class__.__name__}") from None
     return workers_from(data)
@@ -260,11 +245,10 @@ def workers_from(data):
         raise SettingsError("a worker is listed twice")
     claimed = []
     for worker in workers:
-        for folder in worker.folders():
-            for other_name, other in claimed:
-                if folder == other or folder in other.parents or other in folder.parents:
-                    raise SettingsError(f"{worker.name} and {other_name} have folders that are the same or inside one another")
-            claimed.append((worker.name, folder))
+        for other_name, other in claimed:
+            if worker.root == other or worker.root in other.parents or other in worker.root.parents:
+                raise SettingsError(f"{worker.name} and {other_name} have folders that are the same or inside one another")
+        claimed.append((worker.name, worker.root))
     return workers
 
 

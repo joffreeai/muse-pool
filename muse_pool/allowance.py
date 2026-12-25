@@ -1,8 +1,8 @@
-"""The allowance block at the end of a worker's result, and the readings muse-task keeps from it.
+"""The allowance that a worker's account has left, read from what `subscription-status status` prints.
 
-Every task, of every kind, ends with the request in `REQUEST`, so a worker ends its result with what
-`subscription-status status` prints, between two marker lines. A made-up sample in the form `subscription-status status`
-prints (with made-up numbers):
+A gate worker's hook sends that text each time it asks for work, and `muse-gate watch` keeps what it says in the worker's
+`status.json` (`parse_text`). A mail worker ends its reply with the text, between two marker lines, because its task ends
+with the request in `REQUEST` (`parse`). A made-up sample, in the form the command prints:
 
     --- allowance ---
     The user does not have a subscription.
@@ -11,16 +11,21 @@ prints (with made-up numbers):
     Additional tokens: 0% used (10B tokens left)
     --- end ---
 
-When `muse-task` reads a result (`status`, `wait`, `fetch`), it parses the block and keeps the reading, one per worker,
-the newest, in `~/.local/state/muse-task/allowance.json`, never in a queue folder. A reading has the fields of a gate
-worker's `status.json`: `weekly_used_percent`, `weekly_resets_at`, `extra_used_percent` and `checked_at` (when the
-result was written or received). `pool.inspect` uses it when the worker has no fresh `status.json`.
+When `muse-task` reads a mail worker's reply (`status`, `wait`, `fetch`), it keeps the reading, one per worker, the newest,
+in `~/.local/state/muse-task/allowance.json`, never in a queue folder. A reading has the fields of a gate worker's
+`status.json`: `weekly_used_percent`, `weekly_resets_at`, `extra_used_percent` and `checked_at` (when the text was
+received).
 
 The parser reads the usage, reset and additional-tokens lines and skips any line it does not recognise, such as the
 subscription line or a line in another language. Both the usage line and the reset line must be there, none of the
-three recognised lines may appear twice, the reset must be a time in the week after the reading, and the block may hold
-at most 12 non-empty lines. A block that does not parse records nothing. The reset line has no year: it is the year
-that puts the reset soonest after `checked_at`, so a December reading of "Jan 2" means next year.
+three recognised lines may appear twice, the reset must be a time in the week after the reading, and there may be at most
+12 non-empty lines. A text that does not parse records nothing. The reset line has no year: it is the year that puts the
+reset soonest after `checked_at`, so a December reading of "Jan 2" means next year.
+
+A reset line may give its time zone by name, such as `Jan 18 at 10:00 AM CST`. A name other than UTC or GMT gives no
+offset (CST is China time, +08, and also US Central time, -06), so the reading keeps the usage and the extra figure with
+`weekly_resets_at` null, as long as the time could fall in the week after the reading at some offset.
+`pool.judge_reading` counts such a reading only while it is fresh, even at or over the limit.
 
 Python 3.9 standard library only. Tests: tests/test_allowance.py.
 """
@@ -50,10 +55,13 @@ USAGE_RE = re.compile(r"Usage:[ \t]*" + NUMBER + r"[ \t]*%[ \t]+of[ \t]+(?:the[ 
                       re.IGNORECASE)
 RESET_RE = re.compile(r"Weekly[ \t]+limit[ \t]+resets[ \t]+(?P<month>[A-Za-z]{3,9})\.?[ \t]+(?P<day>[0-9]{1,2}),?"
                       r"[ \t]+at[ \t]+(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})(?:[ \t]*(?P<half>[AaPp][Mm]))?"
-                      r"[ \t]+(?P<zone>[+-][0-9]{2}(?::?[0-9]{2})?|UTC|GMT)\.?", re.IGNORECASE)
+                      r"[ \t]+(?P<zone>[+-][0-9]{2}(?::?[0-9]{2})?|[A-Za-z]{2,5})\.?", re.IGNORECASE)
 EXTRA_RE = re.compile(r"Additional[ \t]+tokens:[ \t]*" + NUMBER + r"[ \t]*%[ \t]+used(?:[ \t]*\([^()\n]{0,80}\))?\.?",
                       re.IGNORECASE)
 FENCE_RE = re.compile(r"`{3,}[A-Za-z]{0,10}")          # a Markdown fence around the lines: not part of the output
+NAMED = "named"                      # a zone given by a name other than UTC or GMT, such as CST: no offset to be had
+UNKNOWN = "unknown"                  # a sane reset line whose zone is NAMED: the reset is not known in UTC
+OFFSETS_WEST, OFFSETS_EAST = timedelta(hours=12), timedelta(hours=14)     # the offsets there are: -12 to +14
 
 
 def block_lines(text):
@@ -84,9 +92,11 @@ def month_number(word):
 
 
 def zone_offset(text):
-    """+00, -05, +0530 or +05:30 (or UTC) as a timezone, or None."""
+    """+07, -05, +0530 or +05:30 (or UTC, GMT) as a timezone; NAMED for another zone name; None for no offset."""
     if text.upper() in ("UTC", "GMT"):
         return timezone.utc
+    if text[0] not in "+-":
+        return NAMED
     hours, minutes = int(text[1:3]), int(text[3:].lstrip(":") or 0)
     if hours > 14 or minutes > 59:
         return None
@@ -95,7 +105,10 @@ def zone_offset(text):
 
 
 def reset_time(match, checked):
-    """The reset as an aware UTC time: the year that puts it soonest after `checked`. None when it makes no sense."""
+    """The reset as an aware UTC time: the year that puts it soonest after `checked`. None when it makes no sense.
+
+    UNKNOWN when the zone is NAMED and some offset from -12 to +14 would put the time in the week after `checked`.
+    """
     month, zone = month_number(match.group("month")), zone_offset(match.group("zone"))
     day, hour, minute = int(match.group("day")), int(match.group("hour")), int(match.group("minute"))
     half = (match.group("half") or "").upper()
@@ -106,6 +119,16 @@ def reset_time(match, checked):
             return None
         hour = hour % 12 + (12 if half == "PM" else 0)
     elif hour > 23:
+        return None
+    if zone is NAMED:
+        earliest, latest = checked - PAST_SLACK - OFFSETS_WEST, checked + AHEAD_MAX + OFFSETS_EAST
+        for year in (checked.year - 1, checked.year, checked.year + 1):
+            try:
+                moment = datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if earliest <= moment <= latest:
+                return UNKNOWN
         return None
     local_year = checked.astimezone(zone).year
     candidates = []
@@ -125,7 +148,15 @@ def parse(text, checked):
 
     `checked` is an aware UTC time: when the result was written or received.
     """
-    lines = block_lines(text)
+    return parse_lines(block_lines(text), checked)
+
+
+def parse_text(text, checked):
+    """The reading in what `subscription-status status` printed, with no marker lines around it, or None."""
+    return parse_lines([line.strip() for line in text.splitlines() if line.strip()], checked)
+
+
+def parse_lines(lines, checked):
     if not lines or len(lines) > MAX_LINES:
         return None
     weekly = extra = resets = None
@@ -148,8 +179,8 @@ def parse(text, checked):
             extra = percent(match.group(1))
     if weekly is None or resets is None or ("extra" in seen and extra is None):
         return None
-    return {"weekly_used_percent": weekly, "weekly_resets_at": config.iso(resets), "extra_used_percent": extra,
-            "checked_at": config.iso(checked)}
+    return {"weekly_used_percent": weekly, "weekly_resets_at": None if resets is UNKNOWN else config.iso(resets),
+            "extra_used_percent": extra, "checked_at": config.iso(checked)}
 
 
 # --- the readings, in muse-task's own state
@@ -180,8 +211,9 @@ def valid(reading):
             continue
         if not config.is_number(value) or not math.isfinite(value) or not 0 <= value <= PERCENT_MAX:
             return False
+    resets = reading.get("weekly_resets_at")
     return (config.parse_iso(reading.get("checked_at")) is not None
-            and config.parse_iso(reading.get("weekly_resets_at")) is not None
+            and (resets is None or config.parse_iso(resets) is not None)
             and (reading.get("task") is None or config.is_id(reading.get("task"))))
 
 

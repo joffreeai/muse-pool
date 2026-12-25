@@ -6,7 +6,7 @@
     muse-task wait <id> [--timeout SECONDS]            until it ends (0 done, 3 blocked, 4 failed, expired or invalid, 5 cancelled)
     muse-task fetch <id> --to DIR                      result.md and out/... of a task that has ended
     muse-task cancel <id>                              take a waiting task back, or ask a worker to stop
-    muse-task init <worker> [--kind gate|shell|mail] ...
+    muse-task init <worker> [--kind gate|mail] ...
                                                        add a worker to the settings and make its folders; a public key on
                                                        stdin gives a gate worker's line for ~/.ssh/authorized_keys, and
                                                        --mailbox, --sender, --smtp, --imap, --auth-server and
@@ -41,7 +41,7 @@ def say(text=""):
 
 
 def fail(text):
-    print(f"{PROG}: {text}", file=sys.stderr)
+    print(f"{PROG}: {text}", file=sys.stderr, flush=True)
 
 
 def load_workers():
@@ -132,6 +132,8 @@ def print_info(info):
     say(f"id={info['id']}")
     say(f"worker={info['worker']}")
     say(f"state={info['state']}")
+    if info.get("runs"):
+        say(f"runs={info['runs']}")
     if info.get("age") is not None:
         say(f"age={info['age']}")
     if info.get("cancel_requested"):
@@ -143,13 +145,13 @@ def print_info(info):
     reading = info.get("allowance")
     if reading:
         say(f"allowance={pool.fmt_percent(reading['weekly_used_percent'])} of the weekly allowance used, "
-            f"resets {reading['weekly_resets_at']}")
+            f"resets {reading['weekly_resets_at'] or 'at a time not known in UTC'}")
     print_notes(info)
 
 
 def print_notes(info):
     for note in info.get("notes") or ():
-        say(f"note={clean(note, 300)}")
+        say(f"note={clean(note, 400)}")
 
 
 def cmd_status(args):
@@ -211,7 +213,7 @@ def cmd_init(args):
     mail_settings = {"mailbox": args.mailbox, "sender": args.sender, "login": args.login, "smtp": args.smtp,
                      "imap": args.imap, "password_command": password_command(args.password_command),
                      "auth_server": args.auth_server, "folder": args.folder}
-    done = pool.init_worker(args.worker, kind=args.kind, root=args.root, files=args.files, key_text=key_text,
+    done = pool.init_worker(args.worker, kind=args.kind, root=args.root, key_text=key_text,
                             today=config.now_utc().strftime("%Y-%m-%d"), mail_settings=mail_settings)
     worker = done["worker"]
     fail(f"{worker.name} {'added to' if done['added'] else 'is listed in'} {done['settings']}")
@@ -279,10 +281,9 @@ def build_parser():
 
     one = commands.add_parser("init", help="add a worker, make its folders, and print a gate worker's authorized_keys line")
     one.add_argument("worker", help="the worker's name, such as muse-2")
-    one.add_argument("--kind", choices=config.KINDS, help="gate (default), shell or mail (default with --mailbox or --sender)")
+    one.add_argument("--kind", choices=config.KINDS, help="gate (default) or mail (default with --mailbox or --sender)")
     one.add_argument("--root", metavar="PATH",
                      help="the worker's queue folder, or a mail worker's folder for task records (default ~/muse-pool/<worker>)")
-    one.add_argument("--files", metavar="PATH", help="a shell worker's folder for input and output files")
     one.add_argument("--mailbox", metavar="ADDRESS", help="a mail worker's Muse Mail address, that gets the tasks")
     one.add_argument("--sender", metavar="ADDRESS", help="the address you verified in Muse Mail settings, that sends them")
     one.add_argument("--login", metavar="NAME", help="the login of the sender's mailbox (default: the sender)")
