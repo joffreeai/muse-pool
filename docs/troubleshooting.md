@@ -18,6 +18,7 @@
 | `Host key verification failed` | Your computer's SSH host key changed | Stop and confirm the new fingerprint yourself before pinning it again on the worker |
 | `refused: unknown verb` | The worker sent a command outside the six verbs | Expected behavior for a restricted key; use only the six gate verbs |
 | `refused: another agent was woken for this task after you` | An agent from an earlier wake tried to claim after a newer wake took over | Expected behavior; the late agent ends its run and the newer run proceeds |
+| `error: only 1000 of 5000 bytes came` | The connection broke in the middle of a file, or the agent gave a wrong size | Nothing: the gate kept nothing of it, and the agent sends the file again |
 | `refused: the worker's queue is not set up` | A queue folder is missing | Run `muse-task init <worker>` |
 | Extra text before `wake`/`silent`, or corrupt `get` bytes | A shell startup file (`~/.zshenv` for zsh, `~/.bashrc` for bash) prints text in non-interactive shells | Guard output behind an interactive shell check, or run the pool under a clean user account |
 
@@ -26,11 +27,11 @@
 | You see | Likely cause | Do |
 |---|---|---|
 | `give --smtp, --imap, --auth-server: the defaults are Gmail's` | The login is not a Gmail address | Pass your provider's servers and authserv-id: see [docs/mail-workers.md](mail-workers.md#set-up-a-mail-worker) |
-| Google says app passwords are not available | 2-Step Verification is off, or the account is workspace/school, security-key-only, or Advanced Protection | Turn on 2-Step Verification or use a personal Gmail account |
+| Google says app passwords are not available | 2-Step Verification is off, or the account is a work or school account, uses security keys only, or has Advanced Protection | Turn on 2-Step Verification or use a personal Gmail account |
 | `the task's email could not be sent` | `password_command` failed, SMTP login failed, or non-465 port lacks STARTTLS | Test `<command> > /dev/null && echo works`, verify `smtp` and `login`, or create a new app password |
 | `note=the mailbox of <worker> could not be read` | Same causes for IMAP | Check `imap`, `login`, `folder`, and the app password; `wait` keeps retrying |
 | `note=ignored 1 message that failed authentication` | `auth_server` mismatch, failed DKIM/DMARC, or forged reply | Compare the topmost `Authentication-Results:` header's server name with `auth_server` |
-| A mail task stays `waiting` or `claimed` | Muse has not replied yet (often 20+ minutes), is waiting for attachment approval in the Muse app, sender is unverified, or reply landed in another folder | Check the Muse app for approvals, verify sender in Muse Mail settings, and check `folder` |
+| A mail task stays `waiting` or `claimed` | Muse has not replied yet (often 20+ minutes), is waiting for your approval of its reply in the Muse app (a request lapses after about 30 minutes), sender is unverified, or reply landed in another folder | Check the Muse app for approvals, verify sender in Muse Mail settings, and check `folder` |
 | `result.md` starts with `muse-task: the reply had no status line` | Muse's reply omitted `status: <word>` | Task counts as `failed`; inspect `result.md` and resubmit if needed |
 | `its email would be over 24 MB` | Zipped inputs exceed about 18 MB | Shrink inputs or send the task to a queue worker (`--worker <gate-worker>`) |
 

@@ -186,6 +186,9 @@ class OverAndSettleTests(RunsCase):
         (folder / "out" / "sub").mkdir(parents=True)
         (folder / "out" / "b.txt").write_bytes(b"bb")
         (folder / "out" / "sub" / "a.txt").write_bytes(b"a")
+        (folder / "cancel").write_text("cancel requested\n")
+        (folder / ".tmp").mkdir()
+        (folder / ".tmp" / "half-a-file").write_bytes(b"x")
         runs.end(self.root, "claimed", "task-end", "failed", "its 6 runs were over before it was finished")
         moved = self.root / "failed" / "task-end"
         self.assertFalse(folder.exists())
@@ -199,6 +202,7 @@ class OverAndSettleTests(RunsCase):
             "",
         ]))
         self.assertEqual((moved / "out" / "b.txt").read_bytes(), b"bb")
+        self.assertEqual(sorted(path.name for path in moved.iterdir()), ["in", "out", "result.md", "runs", "status", "task.md"])
 
         # A symlink in out/ does not stop end() from ending the task.
         bad = self.make_task("task-sym", where="claimed")

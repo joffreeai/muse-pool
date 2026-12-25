@@ -151,9 +151,9 @@ class FollowTests(TaskCase):
 
     def finish(self, task_id, status, worker="muse-1"):
         self.wake_and_claim(task_id, worker=worker)
-        self.assertEqual(self.gate(f"put {task_id} out/r.txt", b"R", worker=worker).code, 0)
+        self.assertEqual(self.gate_put(f"{task_id} out/r.txt", b"R", worker=worker).code, 0)
         if status in gate.AGENT_STATUSES:
-            self.assertEqual(self.gate(f"finish {task_id} {status}", b"result text", worker=worker).code, 0)
+            self.assertEqual(self.gate_finish(f"{task_id} {status}", b"result text", worker=worker).code, 0)
         else:
             runs.end(self.worker(worker).root, "claimed", task_id, status, "ended by gate")
 
@@ -233,7 +233,7 @@ class FollowTests(TaskCase):
         self.wake_and_claim(task_id, worker="muse-1")
         self.assertEqual(self.cli("cancel", task_id).lines[-2:], ["was=claimed", "result=cancel requested"])
         self.assertIn("cancel_requested=yes", self.cli("status", task_id).lines)
-        self.gate(f"finish {task_id} cancelled", b"stopped", worker="muse-1")
+        self.gate_finish(f"{task_id} cancelled", b"stopped", worker="muse-1")
 
         # Already ended -> refused.
         run = self.cli("cancel", task_id)
@@ -355,8 +355,8 @@ class ProgramTests(PoolTestCase):
         self.assertTrue(watch.stdout.startswith(b"wake\n"), watch.stdout)
         self.assertEqual(self.muse_gate(f"claim {task_id} 1").returncode, 0)
         self.assertEqual(self.muse_gate(f"get {task_id} in.txt").stdout, b"hello")
-        self.assertEqual(self.muse_gate(f"put {task_id} out.txt", b"HELLO").returncode, 0)
-        self.assertEqual(self.muse_gate(f"finish {task_id} done", b"Done.").returncode, 0)
+        self.assertEqual(self.muse_gate(f"put {task_id} out.txt 5", b"HELLO").returncode, 0)
+        self.assertEqual(self.muse_gate(f"finish {task_id} done 5", b"Done.").returncode, 0)
         self.assertEqual(self.muse_task("wait", task_id, "--timeout", "10").returncode, 0)
         done = self.muse_task("fetch", task_id, "--to", str(self.home / "result"))
         self.assertEqual(done.returncode, 0, done.stderr)

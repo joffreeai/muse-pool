@@ -610,7 +610,7 @@ class TaskStateTests(PoolTestCase):
         self.assertLess(info["age"], 5)
         (self.root / "claimed" / "task-one" / "cancel").write_text("")
         self.assertTrue(self.info()["cancel_requested"])
-        self.gate("finish task-one blocked", b"needs approval")
+        self.gate_finish("task-one blocked", b"needs approval")
         info = self.info()
         self.assertEqual((info["state"], info["runs"]), ("blocked", 1))
 
@@ -618,7 +618,7 @@ class TaskStateTests(PoolTestCase):
         for status in gate.AGENT_STATUSES:
             with self.subTest(status=status):
                 self.put_task("muse-2", f"task-{status}", where="claimed")
-                self.gate(f"finish task-{status} {status}", b"r")
+                self.gate_finish(f"task-{status} {status}", b"r")
                 self.assertEqual(self.info(f"task-{status}")["state"], status)
         for status in ("expired", "invalid"):
             with self.subTest(status=status):
@@ -661,7 +661,7 @@ class TaskStateTests(PoolTestCase):
 
         # Ended tasks get no note even when the hook is quiet.
         self.alive("muse-2", age=3600, at=NOW)
-        self.gate("finish task-stuck done", b"r")
+        self.gate_finish("task-stuck done", b"r")
         self.assertNotIn("notes", self.info("task-stuck", now=NOW))
 
     def test_a_status_the_place_does_not_allow_is_not_believed(self):
@@ -693,7 +693,7 @@ class WaitTests(PoolTestCase):
         with mock.patch.object(gate, "WATCH_SECONDS", 0), mock.patch.object(time, "time", return_value=NOW.timestamp()):
             self.gate("watch")
         self.gate("claim task-one 1")
-        self.gate("finish task-one done", b"r")
+        self.gate_finish("task-one done", b"r")
         clock = Clock()
         info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock)
         self.assertEqual((info["state"], info["timed_out"], clock.sleeps), ("done", False, []))
@@ -704,7 +704,7 @@ class WaitTests(PoolTestCase):
                 self.gate("watch")
             self.gate("claim task-one 1")
 
-        steps = {1: wake_claim, 3: lambda: self.gate("finish task-one blocked", b"r")}
+        steps = {1: wake_claim, 3: lambda: self.gate_finish("task-one blocked", b"r")}
         clock = Clock(on_sleep=lambda count: steps[count]() if count in steps else None)
         with mock.patch.object(config, "now_utc", return_value=NOW):
             info = pool.wait(self.workers, "task-one", sleep=clock.sleep, clock=clock, timeout=100)
@@ -783,9 +783,9 @@ class FetchTests(PoolTestCase):
     def finished(self, task_id="task-one", status="done", outputs=None):
         self.put_task("muse-2", task_id, where="claimed")
         for relative, data in (outputs if outputs is not None else {"video.mp4": b"V" * 10, "notes/a.txt": b"a"}).items():
-            self.assertEqual(self.gate(f"put {task_id} {relative}", data).code, 0)
+            self.assertEqual(self.gate_put(f"{task_id} {relative}", data).code, 0)
         if status in gate.AGENT_STATUSES:
-            self.gate(f"finish {task_id} {status}", b"The result.\n")
+            self.gate_finish(f"{task_id} {status}", b"The result.\n")
         else:
             runs.end(self.root, "claimed", task_id, status, "ended by gate")
 
@@ -888,14 +888,14 @@ class CancelTests(PoolTestCase):
         self.assertEqual((done["was"], done["result"]), ("claimed", "cancel requested"))
         self.assertTrue((folder / "cancel").is_file())
         self.assertEqual(self.gate("touch task-one").lines, ["cancel=yes"])
-        self.assertIn("cancel=yes", self.gate("put task-one a.txt", b"x").text)
-        self.gate("finish task-one cancelled", b"stopped")
+        self.assertIn("cancel=yes", self.gate_put("task-one a.txt", b"x").text)
+        self.gate_finish("task-one cancelled", b"stopped")
         self.assertFalse((self.root / "done" / "task-one" / "cancel").exists())
         self.assertEqual(pool.task_info(self.workers, "task-one")["state"], "cancelled")
 
     def test_a_task_that_ended_or_is_unknown_is_refused(self):
         self.put_task("muse-2", "task-one", where="claimed")
-        self.gate("finish task-one done", b"r")
+        self.gate_finish("task-one done", b"r")
         with self.assertRaisesRegex(paths.Refused, "ended already: done"):
             pool.cancel(self.workers, "task-one")
         with self.assertRaises(pool.NotFound):

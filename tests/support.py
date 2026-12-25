@@ -302,6 +302,14 @@ class PoolTestCase(unittest.TestCase):
         code = gate.run(worker, command, io.BytesIO(stdin) if isinstance(stdin, bytes) else stdin, out, err, words=words)
         return Run(code, out.getvalue() if hasattr(out, "getvalue") else b"", err.getvalue())
 
+    def gate_put(self, words, data=b"", **more):
+        """`put <words>` with the data and its size, as the agent is told to send a file."""
+        return self.gate(f"put {words} {len(data)}", data, **more)
+
+    def gate_finish(self, words, result=b"", **more):
+        """`finish <words>` with the result and its size."""
+        return self.gate(f"finish {words} {len(result)}", result, **more)
+
     def cli(self, *argv, stdin=""):
         """One `muse-task` call, in this process."""
         out, err = io.StringIO(), io.StringIO()

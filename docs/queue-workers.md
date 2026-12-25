@@ -70,9 +70,11 @@ A worker sends one verb per SSH call. The gate reads the verb from `$SSH_ORIGINA
 | `watch` | Reads raw `subscription-status status` output from stdin into `status.json`, writes `.alive`, and waits up to 50 seconds for a ready task | Two lines: `wake` and the `claim` command to run, or `silent` and a reason |
 | `claim <id> <number>` | Starts the run for wake `<number>` (refusing older wake numbers; repeating the same wake number adds no run) | Run header, `worker/how-to-work.md` (with `<id>` filled in), input manifest, already-sent output manifest, and `task.md` last |
 | `get <id> <path>` | Streams one input file, `in/<path>` | The file's exact bytes |
-| `put <id> <path>` | Writes stdin into `out/<path>` atomically (whole or not at all) | `put=<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
+| `put <id> <path> <bytes>` | Writes stdin into `out/<path>`, whole or not at all: when anything but `<bytes>` bytes comes, it keeps nothing and exits 1 | `put=<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
 | `touch <id>` | Marks the task active and checks for cancellation | `cancel=no` or `cancel=yes` |
-| `finish <id> <status>` | Writes stdin into `result.md`, records `<status>`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` (or `already=yes` on a retry) |
+| `finish <id> <status> <bytes>` | Writes stdin (exactly `<bytes>` bytes) into `result.md`, records `<status>`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` (or `already=yes` on a retry) |
+
+A connection that breaks in the middle of a file looks like the end of that file to the gate. That is why `put` and `finish` take the size: `"$(wc -c < 'FILE')"`.
 
 ## Statuses and limits
 
@@ -98,12 +100,14 @@ Limits:
 
 ## Using an existing key that opens a shell
 
-If a worker already has an unrestricted SSH key that opens a shell on your computer, you can still route its calls through `muse-gate` by setting `BEFORE` in `~/workspace/muse-pool/gate` to the path of `bin/muse-gate` and the worker name:
+If a worker already has an unrestricted SSH key that opens a shell on your computer, you can still route its calls through `muse-gate`. In `~/workspace/muse-pool/gate` on the worker, set `BEFORE` to the path of `bin/muse-gate` on your computer and the worker's name:
 
 ```python
-BEFORE = ["~/.claude/skills/muse-pool/bin/muse-gate", "muse-1"]
+BEFORE = [".claude/skills/muse-pool/bin/muse-gate", "muse-1"]
 ```
 
-`muse-gate` accepts the verb and its arguments directly after the worker name when `$SSH_ORIGINAL_COMMAND` is not set.
+The path is relative to your home folder, where an SSH command starts. An absolute path works too, but `~` does not: the wrapper quotes every word, so no shell expands it.
+
+`muse-gate` then finds the verb and its arguments after the worker's name. With a restricted key there is nothing after the name, and it reads `$SSH_ORIGINAL_COMMAND`.
 
 A restricted key (`restrict,command=...` in `~/.ssh/authorized_keys`, with `BEFORE = []`) is the better choice. A shell key can run any command on your computer if prompt injection tricks the agent; a restricted key can run only `muse-gate`'s six verbs inside that worker's queue folder.

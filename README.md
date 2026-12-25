@@ -9,7 +9,7 @@ Your coding agent writes a self-contained task and puts it in a queue folder on 
 
 Why: Muse can make voice and video with Meta's own models, which your coding agent cannot reach, and Muse's allowance is separate from your Claude plan. Add more than one Muse account, and each task goes to the next account that has allowance left.
 
-The **SSH queue** (kind `gate`) is the main way to use `muse-pool`: it handles large files (up to 1 GiB per file and 2 GiB per task), resumes work across runs, and needs no reply approval for attachments. **Email** (kind `mail`) is the second option, for a reader who cannot let Muse reach their computer over SSH.
+The **SSH queue** (kind `gate`) is the main way to use `muse-pool`: it handles large files (up to 1 GiB per file and 2 GiB per task), resumes work across runs, and brings results back without an approval in the Muse app. **Email** (kind `mail`) is the second option, for a reader who cannot let Muse reach their computer over SSH.
 
 ## You need
 
@@ -80,7 +80,7 @@ Your agent writes the task, submits it, waits for it to end, and saves `result.m
 ## Limits
 
 - **Queue workers:** up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task, 1000 files in `in/` and 1000 in `out/`, and 1 MiB for `task.md` and `result.md`. Muse stops a run 10 minutes after it starts; `muse-pool` wakes Muse again for up to 6 runs per task so it can continue from its own notes.
-- **Mail workers:** input files must fit in about 18 MB once zipped (24 MB total email), and Muse is asked to reply with at most 20 MB of files. Replies took 2 to 22 minutes in tests, and Muse may ask you in the Muse app to approve a reply that attaches files.
+- **Mail workers:** input files must fit in about 18 MB once zipped (24 MB total email), and Muse is asked to reply with at most 20 MB of files. Replies took 2 to 22 minutes in tests. Muse asked for approval in the Muse app before most of them, and a request that nobody answers lapses after about 30 minutes.
 - **Privacy:** everything in a task goes to Meta's servers (and through your mailbox for mail workers). Put no passwords, keys, or private files in a task.
 - **Systems:** POSIX only (macOS or Linux); Windows is not supported natively because `muse-pool` uses POSIX file locks.
 

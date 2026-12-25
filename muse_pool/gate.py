@@ -15,14 +15,19 @@ tasks:
     claim <id> <number>   start the run that the wake with this number asked for: print how to work, the task's files,
                           and the task
     get <id> <path>       stream an input file, in/<path>
-    put <id> <path>       read stdin into out/<path>: 1 GiB a file, 2 GiB and 1000 files a task
+    put <id> <path> <bytes>
+                          read stdin into out/<path>: 1 GiB a file, 2 GiB and 1000 files a task
     touch <id>            say that the agent still works on the task; learn whether it was cancelled
-    finish <id> <status>  read the result from stdin; move the task to done/ or failed/
+    finish <id> <status> <bytes>
+                          read the result from stdin; move the task to done/ or failed/
+
+`<bytes>` is the size of what the agent sends. A connection that breaks looks like the end of the file here, so without the
+size half a file would count as a whole one.
 
 `runs.py` decides which task `watch` wakes the agent for. Exit 0: done. Exit 2, `refused: <reason>` on stderr: the request
-breaks a rule, or names nothing there is. Exit 1, `error: <reason>`: something failed on this computer. Each call adds one
-line to ~/.local/state/muse-gate/<worker>.log: the time, the verb, the id, the path, the bytes and the exit code. Never a
-file's contents.
+breaks a rule, or names nothing there is. Exit 1, `error: <reason>`: something failed on this computer, or not all of a
+file came: the same command may work the next time. Each call adds one line to ~/.local/state/muse-gate/<worker>.log: the
+time, the verb, the id, the path, the bytes and the exit code. Never a file's contents.
 
 A refusal never names a folder of this computer, so that a stolen key learns nothing about it from the messages.
 
@@ -34,7 +39,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import sys
 import time
@@ -56,6 +60,10 @@ LOG_MAX = 1 << 20                  # a log over 1 MiB becomes <worker>.log.1, an
 EMPTY_LOG = {"verb": "-", "id": "-", "relpath": "-", "bytes": "-", "note": ""}
 AGENT_STATUSES = ("done", "blocked", "failed", "cancelled")     # the others are the gate's: expired, invalid
 GATE = "~/workspace/muse-pool/gate"                             # the worker's own program that reaches this one
+
+
+class NotWhole(Exception):
+    """Not as many bytes came as the agent said it sends: the connection broke, or the file changed on the way."""
 
 
 class Gate:
@@ -92,6 +100,29 @@ class Gate:
             raise Refused("you do not have this task: it has ended, or was taken back. End your run")
         return real_folder(self.root / "claimed" / task_id, "claimed task")
 
+    # --- what comes on stdin
+
+    def size_given(self, word):
+        """The size of what the agent sends on stdin, in the agent's own words."""
+        if not re.fullmatch(r"[0-9]{1,15}", word.strip()):
+            raise Refused("the last word is the size in bytes of what you send: \"$(wc -c < 'FILE')\"")
+        return int(word)
+
+    def receive(self, size, keep):
+        """Hand stdin to `keep`, piece by piece. NotWhole unless exactly `size` bytes come."""
+        total = 0
+        while True:
+            chunk = self.stdin.read(min(CHUNK, size + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > size:
+                raise NotWhole(f"more than {size} bytes came, so nothing was kept: send it again, with its size now")
+            keep(chunk)
+        if total < size:
+            raise NotWhole(f"only {total} of {size} bytes came, so nothing was kept: send it again")
+        self.log["bytes"] = str(total)
+
     def one_id(self, args, verb):
         if len(args) != 1:
             raise Refused(f"{verb} takes one task id")
@@ -107,13 +138,14 @@ class Gate:
             raise Refused("watch takes no argument")
         self.queue_folder("inbox")
         self.queue_folder("claimed")
+        report = self.stdin.read(MAX_ALLOWANCE + 1)      # before the lock: a connection that hangs here must not hold it
         lock = os.open(self.root / ".watch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 return self.answer("silent", "the last check is still going")
-            self.keep_allowance(self.stdin.read(MAX_ALLOWANCE + 1))
+            self.keep_allowance(report)
             stopped = os.path.lexists(self.root / "STOP")
             paths.atomic_write(self.root / ".alive", f"{config.iso()} {'stopped' if stopped else 'ok'}\n".encode())
             if stopped:
@@ -209,11 +241,12 @@ class Gate:
         self.log["bytes"] = str(total)
 
     def put(self, args):
-        if len(args) != 2:
-            raise Refused("put takes a task id and a path")
+        if len(args) != 3:
+            raise Refused("put takes a task id, a path, and the file's size in bytes")
         task_id = check_id(args[0])
         self.log["id"], self.log["relpath"] = task_id, args[1]
         parts = split_relpath(args[1])
+        size = self.size_given(args[2])
         relpath = "/".join(parts)
         task = self.claimed(task_id)
         outputs = task / "out"
@@ -226,22 +259,18 @@ class Gate:
         room = min(MAX_FILE, MAX_TASK - used)
         if room <= 0:
             raise Refused("the task's output files are already over 2 GiB")
+        if size > room:
+            raise Refused(f"the file is over {room} bytes ({'1 GiB a file' if room == MAX_FILE else '2 GiB a task'})")
         scratch = self.scratch_folder(task)
         temp = paths.temp_name(scratch, "put")
-        digest, total = hashlib.sha256(), 0
+        digest = hashlib.sha256()
         handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(handle, "wb") as stream:
-                while True:
-                    chunk = self.stdin.read(CHUNK)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > room:
-                        which = "1 GiB a file" if room == MAX_FILE else "2 GiB a task"
-                        raise Refused(f"the file is over {room} bytes ({which})")
+                def keep(chunk):
                     digest.update(chunk)
                     stream.write(chunk)
+                self.receive(size, keep)
             folder = self.output_folder(outputs, parts[:-1])
             os.replace(temp, folder / parts[-1])      # the file arrives whole, or not at all
         except BaseException:
@@ -251,8 +280,7 @@ class Gate:
                 pass
             raise
         mark_touched(task)
-        self.log["bytes"] = str(total)
-        self.say(f"put={relpath} bytes={total} sha256={digest.hexdigest()} cancel={self.cancelled(task)}")
+        self.say(f"put={relpath} bytes={size} sha256={digest.hexdigest()} cancel={self.cancelled(task)}")
 
     def check_output_path(self, outputs, parts):
         """Refuse a path whose folders or file would be a symlink or the wrong kind.
@@ -313,14 +341,17 @@ class Gate:
         self.say(f"cancel={self.cancelled(task)}")
 
     def finish(self, args):
-        if len(args) != 2:
-            raise Refused("finish takes a task id and a status")
+        if len(args) != 3:
+            raise Refused("finish takes a task id, a status, and the result's size in bytes")
         task_id = check_id(args[0])
         status = args[1]
         self.log["id"] = task_id
         if status not in AGENT_STATUSES:
             raise Refused(f"the status is one of {', '.join(AGENT_STATUSES)}, not {clean(status, 32)!r}")
-        place = "done" if status in config.ENDED_IN_DONE else "failed"
+        size = self.size_given(args[2])
+        if size > MAX_RESULT:
+            raise Refused(f"the result is over {MAX_RESULT} bytes: put the long part in a file, with `put`")
+        place = runs.place_of(status)
         self.queue_folder(place)
         target = self.root / place / task_id
         if os.path.lexists(self.root / "claimed" / task_id):
@@ -332,18 +363,9 @@ class Gate:
             raise Refused("you do not have this task: it has ended, or was taken back. End your run")
         if os.path.lexists(target):
             raise Refused(f"a task with this id is already in {place}/")
-        data = self.read_stdin(MAX_RESULT, "result")
-        paths.atomic_write(task / "result.md", data)
-        paths.atomic_write(task / "status", (status + "\n").encode())
-        for leftover in ("cancel", ".tmp"):
-            path = task / leftover
-            if os.path.lexists(path):
-                if stat.S_ISDIR(os.lstat(path).st_mode):
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    os.unlink(path)
-        os.rename(task, target)
-        self.log["bytes"] = str(len(data))
+        chunks = []
+        self.receive(size, chunks.append)
+        runs.close(self.root, task, status, b"".join(chunks))
         self.say(f"finished={task_id} status={status}")
 
     def ended_with(self, folder, status):
@@ -352,18 +374,6 @@ class Gate:
                 return stream.read(64).decode("utf-8", "replace").strip() == status
         except (Refused, OSError):
             return False
-
-    def read_stdin(self, limit, what):
-        """All of stdin, or Refused when it is over the limit."""
-        chunks, total = [], 0
-        while True:
-            chunk = self.stdin.read(CHUNK)
-            if not chunk:
-                return b"".join(chunks)
-            total += len(chunk)
-            if total > limit:
-                raise Refused(f"the {what} is over {limit} bytes")
-            chunks.append(chunk)
 
 
 def guide():
@@ -460,6 +470,10 @@ def run(name, raw_command, stdin, stdout, stderr, words=None):
             code = REFUSED
             log["note"] = log["note"] or str(error)
             stderr.write(f"refused: {error}\n")
+        except NotWhole as error:
+            code = ERROR
+            log["note"] = str(error)
+            stderr.write(f"error: {error}\n")
         except BrokenPipeError:
             code = ERROR
             log["note"] = "the client went away"

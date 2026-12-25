@@ -217,7 +217,7 @@ class HookTests(HookCase):
                                capture_output=True, text=True, env=self.base_env(), timeout=30)
         self.assertEqual(claim.returncode, 0, claim.stderr)
         name = "a 'quoted' \"$HOME\" $(touch pwned) `id`.txt"
-        put = subprocess.run([str(self.gate_bin), "put", "task-one", name],
+        put = subprocess.run([str(self.gate_bin), "put", "task-one", name, "5"],
                              input=b"hello", capture_output=True, env=self.base_env(), timeout=30)
         self.assertEqual(put.returncode, 0, put.stderr)
         self.assertEqual((self.root / "claimed" / "task-one" / "out" / name).read_bytes(), b"hello")

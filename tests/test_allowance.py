@@ -376,7 +376,7 @@ class ResultTests(PoolTestCase):
     def test_a_gate_result_with_an_allowance_block_is_not_parsed(self):
         self.pool_of("muse-2")
         self.put_task("muse-2", "task-one", where="claimed")
-        self.assertEqual(self.gate("finish task-one done", block().encode()).code, 0)
+        self.assertEqual(self.gate_finish("task-one done", block().encode()).code, 0)
         info = pool.task_info(config.load_settings(), "task-one")
         self.assertNotIn("allowance", info)
         self.assertEqual(allowance.load(), {})

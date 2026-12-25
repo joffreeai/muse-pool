@@ -11,6 +11,8 @@ answers one with `muse-gate claim`. The time of task.md is the last call an agen
 Python 3.9 standard library only. Tests: tests/test_runs.py.
 """
 import os
+import shutil
+import stat
 from pathlib import Path
 
 from . import config, paths
@@ -82,6 +84,24 @@ def why_over(task, now):
     return None
 
 
+def place_of(status):
+    """The folder that a task goes to when it ends with this status."""
+    return "done" if status in config.ENDED_IN_DONE else "failed"
+
+
+def close(root, task, status, result):
+    """Write how a task ended, drop what only the queue needed, and move the task to done/ or failed/."""
+    atomic_write(task / "result.md", result)
+    atomic_write(task / "status", (status + "\n").encode())
+    for leftover in (task / "cancel", task / ".tmp"):
+        if os.path.lexists(leftover):
+            if stat.S_ISDIR(os.lstat(leftover).st_mode):
+                shutil.rmtree(leftover, ignore_errors=True)
+            else:
+                os.unlink(leftover)
+    os.rename(task, Path(root) / place_of(status) / task.name)
+
+
 def end(root, place, task_id, status, reason):
     """End a task that its agent did not end: say why in result.md, and move it. What the agent sent stays in out/."""
     task = Path(root) / place / task_id
@@ -93,9 +113,7 @@ def end(root, place, task_id, status, reason):
     lines = [f"muse-pool ended this task: {reason}.", "",
              f"Wakes: {runs.wakes}. Runs that started: {runs.count}. Files that came: {len(sent)}."]
     lines += [f"- out/{relative}" for relative in sent]
-    atomic_write(task / "result.md", ("\n".join(lines) + "\n").encode("utf-8", "replace"))
-    atomic_write(task / "status", (status + "\n").encode())
-    os.rename(task, Path(root) / ("done" if status in config.ENDED_IN_DONE else "failed") / task_id)
+    close(root, task, status, ("\n".join(lines) + "\n").encode("utf-8", "replace"))
 
 
 def settle(root, now):
@@ -156,7 +174,7 @@ def start(task, number):
     agent may ask again, for an answer that was lost.
     """
     runs = Runs(task)
-    if number != str(runs.wakes):
+    if not runs.wakes or number != str(runs.wakes):
         raise Refused("another agent was woken for this task after you: end your run")
     if runs.unanswered:
         note(task, "started")

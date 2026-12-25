@@ -89,7 +89,7 @@ A mail worker's entry in `~/.config/muse-pool/workers.json` (or `$MUSE_POOL_CONF
    ```
 
    `init` writes the entry, makes the folder for the task records, and prints the next steps. `--password-command` is split into words the way a shell would split it, and it is never run by a shell. `--login` and `--folder` are there when the login is not the sender, or replies come to another folder. `init` logs in to nothing: the first task's email shows whether the settings work.
-6. **Expect to approve replies that bring files.** Muse's own documentation for its mail connector (checked 20 Dec 2026) says that an email from Muse Mail to a verified address needs no approval unless it attaches a file. So Muse may ask you, in the Muse app, to approve a reply that brings files. Until you approve it, the task stays `waiting`, or `claimed` if Muse said that it had started.
+6. **Expect to approve replies.** Muse's own documentation for its mail connector (checked 20 Dec 2026) says that an email from Muse Mail to a verified address needs no approval unless it attaches a file. In tests in December 2026, Muse asked before most replies, with or without files. The request shows in the Muse app, and lapses after about 30 minutes when nobody answers it. Until you approve it, the task stays `waiting`, or `claimed` if Muse said that it had started.
 7. **Try one small task.** `echo 'Reply with the word pong.' | muse-task submit --instructions - --worker my-muse --title 'Setup test'`, then `muse-task wait <id>` and `muse-task fetch <id> --to DIR`. The first reply can take 20 minutes or more. If `status` says that messages failed authentication, see [docs/troubleshooting.md](troubleshooting.md).
 
 ## Security

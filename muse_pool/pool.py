@@ -711,7 +711,8 @@ def submit(workers, instructions, inputs=(), deadline="2h", worker_name="auto", 
         raise Refused(f"a task with the id {task_id} exists already")
     staged = stage_inputs(inputs)
     text = task_text(task_id, created_by, now, due, title, instructions)
-    parcel = Parcel(task_id, title, checked_size(f"{text}\n{allowance.REQUEST}\n").decode("utf-8"), staged, now)
+    task_file = checked_size(text)
+    parcel = Parcel(task_id, title, f"{text}\n{allowance.REQUEST}\n", staged, now)
     readings = allowance.load()
     notes, views = [], [inspect(worker, now, readings) for worker in workers]
     for view in views:
@@ -742,7 +743,7 @@ def submit(workers, instructions, inputs=(), deadline="2h", worker_name="auto", 
             tell(f"{worker.name}: the task's email could not be sent ({failure}): trying the next eligible worker")
         view["usable"], view["why_not"] = False, f"its email could not be sent ({failure})"
         decide(views)
-    build_gate_task(worker, task_id, checked_size(text), staged)
+    build_gate_task(worker, task_id, task_file, staged)
     return {"id": task_id, "worker": worker.name, "notes": notes}
 
 
