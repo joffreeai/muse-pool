@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs one command on the owner's computer: over the owner's tailnet, through Muse's proxy, with the host key pinned.
-# Usage: mac-ssh.sh '<command>'        for the pool: mac-ssh.sh 'poll 55'
+# Usage: mac-ssh.sh '<command>'        for the pool: ~/workspace/muse-pool/gate watch
 # Set the two lines below before the first use.
 OWNER_USER="REPLACE-WITH-THE-USER-NAME-ON-THE-OWNERS-COMPUTER"
 OWNER_ADDRESS="REPLACE-WITH-THE-OWNERS-TAILNET-ADDRESS"

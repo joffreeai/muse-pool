@@ -1,96 +1,109 @@
 # Queue workers (SSH)
 
-This is the advanced setup. A **mail worker** is the easy one: it needs only Muse Mail and Gmail, with no SSH server and no Tailscale. Use a mail worker unless you need to send input files over about 18 MB (a task's email is at most 24 MB) or get back more than 20 MB of files, or your Muse account does not have Muse Mail. See [docs/mail-workers.md](mail-workers.md).
+A **queue worker** (kind `gate`) is the main way to use `muse-pool`. It takes tasks from a queue folder on your computer over SSH, through one restricted SSH key that can run one program, `bin/muse-gate`, and nothing else.
 
-A queue worker takes its tasks from a folder on your computer over SSH, through one restricted SSH key that can run one program, `bin/muse-gate` (kind `gate`), and nothing else. The legacy `shell` kind also uses a queue folder, with an unrestricted SSH key; it exists only so an older setup keeps working while you move it to `gate`.
+If you cannot let Muse reach your computer over SSH, use a mail worker instead (see [docs/mail-workers.md](mail-workers.md)).
 
 ## Set up a worker
 
-These steps add a queue worker (kind `gate`).
+You need a computer that stays on with an SSH server (on macOS: System Settings, General, Sharing, Remote Login; turned on for your user only), Tailscale connected to a tailnet with incoming connections allowed, Python 3.9 or newer, a Muse account for each worker, and a Tailscale account that each worker joins.
 
-You need an always-on computer with an SSH server (macOS: System Settings, General, Sharing, Remote Login; on for your own user only) and Tailscale, Python 3.9 or later, a Muse account for each worker, and a Tailscale account that all of them join.
-
-1. **Clone the repository, and make `muse-task` easy to type.** `git clone https://github.com/joffreeai/muse-pool ~/.claude/skills/muse-pool`, then `ln -s ~/.claude/skills/muse-pool/bin/muse-task ~/.local/bin/muse-task`. A queue worker needs a clone that stays put, not the Claude Code plugin: its line in `~/.ssh/authorized_keys` names `bin/muse-gate` by its path, and a plugin's folder changes with each version. If your Python is not `/usr/bin/python3`, change the first line of `bin/muse-gate`, which `sshd` starts without your `PATH`.
-2. **Add the worker.** `muse-task init muse-1` adds `muse-1` to your settings file and makes its queue. Pick any name that matches `[a-z0-9][a-z0-9-]{2,63}`. Use one name for one Muse account.
-3. **Sign in to the Muse account** in a browser profile of its own, so that two accounts never share one.
-4. **Send the setup message.** Paste `worker/setup-message.md` into the account's chat, with the worker's name in place of `<worker>`. The agent checks for its SSH key (or makes one), asks you to approve its device on your tailnet, and then waits for you.
-5. **Add its key to your computer.** The agent shows you its public key. Give it to `muse-task init`, and add the line it prints to `~/.ssh/authorized_keys`:
-
+1. **Clone the repository to a fixed path.**
+   ```bash
+   git clone https://github.com/joffreeai/muse-pool ~/.claude/skills/muse-pool
+   ln -s ~/.claude/skills/muse-pool/bin/muse-task ~/.local/bin/muse-task
+   ```
+   A queue worker needs a clone whose path stays put, not the Claude Code plugin: its line in `~/.ssh/authorized_keys` names `bin/muse-gate` by its path, and a plugin's folder changes on updates. If your Python is not `/usr/bin/python3`, update the first line of `bin/muse-gate`, which `sshd` starts without your `PATH`.
+2. **Add the worker.** Run `muse-task init muse-1` to add `muse-1` to `~/.config/muse-pool/workers.json` and create its queue folders (`~/muse-pool/muse-1/` by default). Pick any name matching `[a-z0-9][a-z0-9-]{2,63}`, one per Muse account.
+3. **Sign in to the Muse account** in a browser profile of its own, so two accounts never share a profile.
+4. **Send the first message.** Paste `worker/setup-message.md` into the account's chat, with the worker's name in place of `<worker>`. Muse checks for its SSH key (or creates one), sends a Tailscale device approval link, and waits for you. Approve its device on your tailnet.
+5. **Add its restricted key to your computer.** Pipe the public key Muse printed into `muse-task init`:
    ```bash
    printf '%s\n' 'ssh-ed25519 AAAA... muse-1-2026-01-15' | muse-task init muse-1
    ```
+   Compare the fingerprint `muse-task` prints with the one Muse showed. Add the `restrict,command=...` line to `~/.ssh/authorized_keys`. `muse-task` refuses private keys and never edits `~/.ssh`.
+6. **Send Muse your host details.** Give Muse three values: your user name on your computer, its tailnet address, and its SSH host key fingerprint from `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Muse installs `~/workspace/ssh-mac/proxy_connect.py`, `~/workspace/ssh-mac/mac-ssh.sh`, and `~/workspace/muse-pool/gate`, pins your host key after checking the fingerprint, and runs `~/workspace/muse-pool/gate watch < /dev/null` once.
+7. **Check the test answer.** Muse reports the two lines `gate watch` printed: `silent` on line 1, and a reason on line 2 (such as `no task is waiting`), after up to 50 seconds. If it failed, see [docs/troubleshooting.md](troubleshooting.md).
+8. **Send the second message (hook and charter).** Ask Muse to create one hook with these exact settings:
+   - **Name:** `muse-pool`
+   - **Schedule:** every 60 seconds
+   - **Script timeout:** 180 seconds
+   - **Script:** the full contents of `worker/hook.sh`
+   - **Prompt for the agent it wakes:** the full contents of `worker/charter.md`
+9. **Run a small test task.** Wait up to a minute for `muse-task workers` to show a fresh heartbeat, then run:
+   ```bash
+   echo 'Write the word pong in out/pong.txt.' | muse-task submit --instructions - --worker muse-1 --title 'Setup test'
+   muse-task wait <id>
+   muse-task fetch <id> --to <a new folder>
+   ```
 
-   `muse-task` prints the key's fingerprint, to compare with the one the agent showed you. It refuses a private key, and shows nothing of it.
-6. **Send the agent three things:** your user name on your computer, your computer's tailnet address, and its host key fingerprint, from `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. The agent installs the two helper files from the message, records your host key with one connection, checks that the fingerprint matches yours, and then pins it.
-7. **See `state=ok`.** The message ends with the agent running `poll` and reporting what it printed. If it did not print `state=ok`, see [docs/troubleshooting.md](troubleshooting.md).
-8. **Approve it and give it its charter.** Send `worker/charter.md` as a message, with your own rules added under "The owner's additions" if you have any (they may only narrow what the charter allows). The agent saves it as the rules for every task.
-9. **Give it the hook.** Send `worker/hook.sh` and ask the agent to install it the way Muse installs hooks, with the worker's name set. First run it with `HATCH_HOOK_DRY_RUN=1`: it checks what it needs and sends nothing. Then look at what `subscription-status status` prints on the worker (see [The hook's allowance report](#the-hooks-allowance-report)).
-10. **Try one small task.** `echo 'Reply with the word pong in out/pong.txt.' | muse-task submit --instructions - --worker muse-1`, then `muse-task wait`, then `muse-task fetch`. `muse-task workers` shows the heartbeat within a minute of the hook running.
-
-To add a second account, do all of it again with a second name and its own queue folder. Each worker's key, device and queue are its own.
+To add a second Muse account, repeat these steps with a second name. Each worker has its own key, tailnet device, and queue folder.
 
 ## The settings file
 
-`~/.config/muse-pool/workers.json`, or the file that the environment variable `MUSE_POOL_CONFIG` names. `muse-task init` makes it, and `workers.example.json` shows every field. The order of the list is the round robin's order.
+`~/.config/muse-pool/workers.json`, or the file named by `$MUSE_POOL_CONFIG`. `muse-task init` creates and updates it, and `workers.example.json` shows every field. The list order is the round-robin order.
 
 | Field | Meaning |
 |---|---|
 | `name` | Required. Matches `[a-z0-9][a-z0-9-]{2,63}` |
-| `kind` | `gate` (the default), `shell` or `mail` |
-| `root` | The queue folder, or a mail worker's folder for its task records. Default `~/muse-pool/<name>`. A `shell` worker needs one |
-| `files` | `shell` only: the folder for its input and output files. Default `~/muse-pool/<name>` |
-| `enabled` | `false` switches the worker off: no task goes to it, in turn or by name. Its gate still answers, so a task it holds can end |
-| `note` | Text for you |
-| `mailbox` | `mail` only, required: the account's Muse Mail address, which gets the tasks |
-| `sender` | `mail` only, required: your address that you verified in Muse Mail settings. Tasks come from it, and replies go to its mailbox |
-| `login` | `mail` only: the login of the sender's mailbox, for both servers. Default: the sender |
-| `smtp` | `mail` only, required: `host:port` of the server that sends. Port 465 is TLS from the start; any other port must offer STARTTLS, or nothing is sent |
-| `imap` | `mail` only, required: `host:port` of the sender's mailbox, read over TLS (port 993, as a rule) |
-| `password_command` | `mail` only, required: a program and its arguments, as a list of strings, that prints the mailbox password on its first line. It runs without a shell, for at most 60 seconds, and only when a login needs the password |
-| `auth_server` | `mail` only, required: the name your mail provider writes at the start of its `Authentication-Results` headers (its authserv-id), or `"none"` to read replies without checking them |
-| `folder` | `mail` only: the IMAP folder that replies come to. Default `INBOX` |
+| `kind` | `gate` (default) or `mail` |
+| `root` | The queue folder, or a mail worker's task-record folder. Default `~/muse-pool/<name>` |
+| `enabled` | `false` switches the worker off: no task goes to it, in turn or by name. Its gate still answers so a claimed task can finish |
+| `note` | Optional note for you |
+| `mailbox` | `mail` only, required: the account's Muse Mail address |
+| `sender` | `mail` only, required: your verified address in Muse Mail settings |
+| `login` | `mail` only: the login for SMTP and IMAP. Default: `sender` |
+| `smtp` | `mail` only, required: `host:port` of the outgoing mail server (port 465 uses TLS; other ports require STARTTLS) |
+| `imap` | `mail` only, required: `host:port` of the incoming mail server (TLS only) |
+| `password_command` | `mail` only, required: a list of strings (program and arguments) that prints the mailbox password on line 1, run without a shell |
+| `auth_server` | `mail` only, required: the authserv-id in your provider's `Authentication-Results` headers, or `"none"` to skip checks |
+| `folder` | `mail` only: the IMAP folder for replies. Default `INBOX` |
 
-No two workers may share a folder, or have one inside another. When `MUSE_POOL_CONFIG` is set while you run `muse-task init`, the line it prints starts with `env MUSE_POOL_CONFIG=<path>`, because `sshd` starts the gate with an empty environment.
+No two workers may share a folder or nest one inside another. If `$MUSE_POOL_CONFIG` is set when you run `muse-task init`, the `authorized_keys` line begins with `env MUSE_POOL_CONFIG=<path>` because `sshd` starts the gate with a minimal environment.
 
-## The gate's seven verbs
+## The gate's six verbs
 
-The worker sends one verb a call, as the command of its SSH connection. Anything else is refused: `refused: <reason>` on stderr, exit 2.
+A worker sends one verb per SSH call. The gate reads the verb from `$SSH_ORIGINAL_COMMAND` (for a restricted key) or from its command-line arguments after the worker name (for a shell key). Anything else exits 2 with `refused: <reason>` on stderr.
 
 | Verb | Does | Prints |
 |---|---|---|
-| `poll [seconds]` | Writes the heartbeat, names the tasks the worker has claimed, and waits up to 55 seconds for a waiting one | `state=ok` (or `stopped`); `claimed=<id> age=<seconds since its last touch>`; `task=<id>` for each waiting task, oldest first |
-| `claim <id>` | Moves the task from `inbox/` to `claimed/`; claiming a task the worker already holds shows it again | `claimed=<id>` (and ` again=yes`); `task_lines=<N>`; the N lines of `task.md`; `files=<M>`; then one `path<TAB>size<TAB>sha256` line for each input file |
-| `get <id> <path>` | Streams one input file, `in/<path>` | The file's bytes |
-| `put <id> <path>` | Reads stdin into `out/<path>`, whole or not at all | `put=<path> bytes=<n> sha256=<hex>` |
-| `touch <id>` | Marks the task as still being worked on | `cancel=no` or `cancel=yes` |
-| `finish <id> <status>` | Reads the result text from stdin into `result.md`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` |
-| `status` | Reads the worker's allowance report (JSON) from stdin into `status.json` | `status=saved` |
+| `watch` | Reads raw `subscription-status status` output from stdin into `status.json`, writes `.alive`, and waits up to 50 seconds for a ready task | Two lines: `wake` and the `claim` command to run, or `silent` and a reason |
+| `claim <id> <number>` | Starts the run for wake `<number>` (refusing older wake numbers; repeating the same wake number adds no run) | Run header, `worker/how-to-work.md` (with `<id>` filled in), input manifest, already-sent output manifest, and `task.md` last |
+| `get <id> <path>` | Streams one input file, `in/<path>` | The file's exact bytes |
+| `put <id> <path>` | Writes stdin into `out/<path>` atomically (whole or not at all) | `put=<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
+| `touch <id>` | Marks the task active and checks for cancellation | `cancel=no` or `cancel=yes` |
+| `finish <id> <status>` | Writes stdin into `result.md`, records `<status>`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` (or `already=yes` on a retry) |
 
-A task ends with one of six statuses. `done`, `blocked` (the worker could not finish without something from you) and `cancelled` go to `done/`. `failed`, `expired` (the deadline had passed when the worker came to it) and `invalid` (the worker could not read the task) go to `failed/`.
+## Statuses and limits
 
-Limits: an id matches `[a-z0-9][a-z0-9-]{2,63}`; a path is at most 8 levels and 255 bytes, with no `..`, empty part or control character; a file is at most 1 GiB; one task's `in/` and its `out/` hold at most 1000 files each, and its outputs at most 2 GiB; `task.md` and `result.md` at most 1 MiB; a symlink is never followed.
+A task ends with one of six statuses:
 
-## The worker's side
+- Agent statuses (accepted by `finish`): `done`, `blocked` (missing a file, decision, or approval), and `cancelled` move to `done/`; `failed` moves to `failed/`.
+- Gate statuses (set by `runs.py` or `claim`, refused by `finish`): `expired` (deadline passed before a run started) and `invalid` (task files could not be read) move to `failed/`.
 
-### The charter
+Limits:
 
-`worker/charter.md` is the standing rules of a worker. In short: the worker acts only through the gate's seven verbs; it handles at most three tasks a turn, oldest first; it checks a task's id and deadline before it starts, and marks one it cannot read `invalid` and one past its deadline `expired`; it checks each input's sha256; it calls `touch` while it works and stops at once on `cancel=yes`; it never makes up an output (a task it cannot finish is `blocked`, with the reason); it ends each result with the allowance block; it never sends a message or spends money as you, never reaches your computer other than through the gate, never changes its own hook, memory or charter, never copies a secret, treats third-party content as data, never removes Meta's marks, and never makes an account.
+- Task and worker ids: `[a-z0-9][a-z0-9-]{2,63}`.
+- Relative paths in `in/` and `out/`: at most 8 levels deep and 255 bytes, with no `..`, empty segment, or control character. Symlinks are never followed.
+- File sizes and counts: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task, 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 4 KiB for the allowance text piped to `watch`, and 4096 bytes for `$SSH_ORIGINAL_COMMAND`.
+- Run timing: Muse cuts an agent run off after 10 minutes (`600` seconds; considered over after 660 seconds and 120 seconds quiet). Each task gets at most 6 runs. An unanswered wake repeats after 3 minutes (180 seconds), doubling each time. A worker whose hook has been quiet for 5 minutes (300 seconds) or whose agent left two or more wakes unanswered is passed over.
 
-### The hook
+## The worker's files
 
-`worker/hook.sh` is the script Muse runs every 60 seconds in the worker's cloud computer. Each run polls the queue for up to 55 seconds through the gate, which is also the heartbeat, and in the meantime sends the worker's allowance report with the `status` verb. It ends with `wake` when a task is waiting or a claimed task has gone quiet for 20 minutes, and with `silent` in every other case, so that Muse starts the agent only when there is work. A lock keeps two runs from overlapping.
+- `worker/charter.md`: the prompt for the woken agent. It tells Muse to run the `claim` command and states the fixed limits no task can widen.
+- `worker/how-to-work.md`: the step-by-step work guide. `muse-gate claim` prints it from your computer on every run, so edits take effect without changing anything on the worker.
+- `worker/hook.sh`: the 1-minute hook script. It pipes `subscription-status status` into `~/workspace/muse-pool/gate watch` and passes the two-line `wake` or `silent` answer to Muse's hook runtime. All scheduling, run counting, and allowance parsing happen on your computer.
+- `worker/gate`: the worker's small Python wrapper around `~/workspace/ssh-mac/mac-ssh.sh`. It quotes every argument cleanly with `shlex.join`.
+- `worker/mac-ssh.sh` and `worker/proxy_connect.py`: the SSH wrapper and Tailscale proxy relay, installed by `worker/setup-message.md`.
 
-Settings, as environment variables (the defaults are right for the setup above):
+## Using an existing key that opens a shell
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MUSE_POOL_WORKER` | none | The worker's name, as given to `muse-task init` |
-| `MUSE_POOL_MAC_SSH` | `~/workspace/ssh-mac/mac-ssh.sh` | The wrapper that runs one command on your computer |
-| `MUSE_POOL_ALLOWANCE_COMMAND` | `subscription-status` | The command that prints the worker's allowance, run as `<command> status` |
-| `MUSE_POOL_POLL_SECONDS` | `55` | How long a poll waits (55 at most) |
-| `MUSE_POOL_STALE_SECONDS` | `1200` | A claimed task untouched this long wakes the agent |
-| `MUSE_POOL_LOCK` | `~/.cache/muse-pool/hook.lock` | The lock file |
+If a worker already has an unrestricted SSH key that opens a shell on your computer, you can still route its calls through `muse-gate` by setting `BEFORE` in `~/workspace/muse-pool/gate` to the path of `bin/muse-gate` and the worker name:
 
-### The hook's allowance report
+```python
+BEFORE = ["~/.claude/skills/muse-pool/bin/muse-gate", "muse-1"]
+```
 
-The report has exactly seven fields: `worker`, `checked_at`, `weekly_used_percent`, `weekly_resets_at`, `extra_used_percent`, `ok` and `error`. The hook builds it from what `subscription-status status` prints ([docs/how-it-works.md](how-it-works.md#the-allowance-block) shows the four lines): the usage line gives the weekly figure, the reset line gives the reset, and the tokens line gives the extra figure. The reset line has no year, so the hook takes the one that puts it soonest after now, and turns it into UTC by the line's own offset; a reset more than 8 days ahead is left out. Other lines are passed over. If it finds no weekly percentage, it reports `ok: false` and the worker is passed over. Before you rely on it, run `subscription-status status` on the worker, and change `ALLOWANCE_PARSER` in the hook, and its test, if the output has another shape. A worker that reports nothing is still used, but only when no worker with a good report can take the task.
+`muse-gate` accepts the verb and its arguments directly after the worker name when `$SSH_ORIGINAL_COMMAND` is not set.
+
+A restricted key (`restrict,command=...` in `~/.ssh/authorized_keys`, with `BEFORE = []`) is the better choice. A shell key can run any command on your computer if prompt injection tricks the agent; a restricted key can run only `muse-gate`'s six verbs inside that worker's queue folder.
