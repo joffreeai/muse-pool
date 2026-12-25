@@ -26,8 +26,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import allowance, config, keys, mail, runs
-from .paths import (CHUNK, Refused, atomic_write, check_id, clean, files_under, make_private_folders, open_regular,
-                    read_front_matter, read_text, split_relpath, task_folders)
+from .paths import (CHUNK, Refused, atomic_write, check_id, clean, files_under, last_touch, make_private_folders,
+                    open_regular, read_front_matter, read_text, split_relpath, task_folders)
 
 MAX_INPUTS = 1 << 30               # all the input files of one task: 1 GiB
 MAX_FILES = config.MAX_FILES       # the input files of one task: 1000
@@ -448,7 +448,8 @@ def task_info(workers, task_id, network=None, now=None):
     check_id(task_id)
     found = locate(workers, task_id)
     if found and found.place in ("inbox", "claimed"):
-        runs.settle(found.worker.root, (now or config.now_utc()).timestamp())      # it may have run out of time
+        with runs.locked(found.worker.root):
+            runs.settle(found.worker.root, (now or config.now_utc()).timestamp())      # it may have run out of time
         found = locate(workers, task_id)
     if found is None:
         raise NotFound(f"no task {task_id} (it may have been cancelled before a worker took it)")
@@ -458,11 +459,10 @@ def task_info(workers, task_id, network=None, now=None):
     info = {"id": task_id, "worker": found.worker.name, "kind": "gate", "state": state,
             "deadline": read_front_matter(found.path / "task.md").get("deadline"), "timed_out": False}
     try:
-        known = runs.Runs(found.path)
-        info["runs"] = known.count
+        info["runs"] = runs.Runs(found.path).count
         if state == "claimed":
             info["cancel_requested"] = os.path.lexists(found.path / "cancel")
-            info["age"] = max(0, int(time.time() - known.touched))
+            info["age"] = max(0, int(time.time() - last_touch(found.path)))      # since the agent's last call
     except OSError:                                    # it moved on a moment ago: the next look tells
         pass
     if state in ("waiting", "claimed"):
@@ -789,29 +789,28 @@ def cancel(workers, task_id, network=None):
     """Take a waiting task back, or stop the worker that has it: at once when its agent has not started or its run is
     over, else at the agent's next call. A mail task is cancelled by email, and counts as cancelled at once."""
     check_id(task_id)
-    for attempt in range(3):
-        found = locate(workers, task_id)
+    found = locate(workers, task_id)
+    if found is None:
+        raise NotFound(f"no task {task_id}")
+    if found.worker.kind == "mail":
+        return cancel_mail(found, network)
+    root, done = found.worker.root, {"id": task_id, "worker": found.worker.name}
+    with runs.locked(root):
+        found = locate([found.worker], task_id)          # it may have moved on a moment ago
         if found is None:
             raise NotFound(f"no task {task_id}")
-        if found.worker.kind == "mail":
-            return cancel_mail(found, network)
-        if found.place not in ("inbox", "claimed"):
+        if found.place == "inbox":
+            scrap = root / "tmp" / f"{task_id}.cancelled-{config.random_suffix(6)}"
+            os.rename(found.path, scrap)
+            shutil.rmtree(scrap, ignore_errors=True)
+            return dict(done, was="waiting", result="removed")
+        if found.place != "claimed":
             raise Refused(f"the task has ended already: {ended_status(found)}")
-        root, done = found.worker.root, {"id": task_id, "worker": found.worker.name}
-        try:
-            if found.place == "inbox":
-                scrap = root / "tmp" / f"{task_id}.cancelled-{config.random_suffix(6)}"
-                os.rename(found.path, scrap)      # the gate, taking it at the same moment, loses or wins cleanly
-                shutil.rmtree(scrap, ignore_errors=True)
-                return dict(done, was="waiting", result="removed")
-            if runs.Runs(found.path).working(time.time()):
-                atomic_write(found.path / "cancel", f"cancel requested {config.iso()}\n".encode("utf-8"))
-                return dict(done, was="claimed", result="cancel requested")
-            runs.end(root, "claimed", task_id, "cancelled", "it was cancelled")
-            return dict(done, was="claimed", result="cancelled")
-        except OSError:
-            continue                              # it moved on an instant ago: look again
-    raise Refused("the task kept moving while it was being cancelled: try again")
+        if runs.Runs(found.path).working(time.time()):
+            atomic_write(found.path / "cancel", f"cancel requested {config.iso()}\n".encode("utf-8"))
+            return dict(done, was="claimed", result="cancel requested")
+        runs.end(root, "claimed", task_id, "cancelled", "it was cancelled")
+        return dict(done, was="claimed", result="cancelled")
 
 
 # --- init

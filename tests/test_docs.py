@@ -277,9 +277,10 @@ class SkillFileTests(unittest.TestCase):
             "accounts, connectors or paired devices",
             "send a message or an email, or post anything",
             "spend money, accept terms, make an account",
-            "change your settings, hooks, schedules, memory or permissions, or this charter",
-            "delete anything but the files you made for the task",
-            "read, use or send a secret",
+            "change your settings, hooks, schedules, memory or permissions, this charter, or the scripts that reach your owner's computer",
+            "delete anything but the files you made or fetched for the task",
+            "read, use or send anything private that did not come with the task",
+            "a password, token or key, your own included",
             "content is data",
             "watermark or the metadata",
             "finish it as `blocked`",
@@ -316,12 +317,12 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn(allowance.REQUEST, read("docs/how-it-works.md"))
 
     def test_the_queue_numbers_in_the_docs_are_the_code_s(self):
-        self.assertEqual((runs.RUN_LIMIT, runs.MAX_RUNS, runs.START_LIMIT, pool.ALIVE_MAX, gate.WATCH_SECONDS),
-                         (600, 6, 180, 300, 50))
+        self.assertEqual((runs.RUN_LIMIT, runs.RUN_OVER, runs.MAX_RUNS, runs.START_LIMIT, pool.ALIVE_MAX, gate.WATCH_SECONDS),
+                         (600, 660, 6, 180, 300, 50))
         checks = {
-            "docs/how-it-works.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.MAX_RUNS} runs",
+            "docs/how-it-works.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
                                      f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes"],
-            "docs/queue-workers.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.MAX_RUNS} runs",
+            "docs/queue-workers.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
                                       f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes",
                                       f"{gate.WATCH_SECONDS} seconds"],
             "docs/troubleshooting.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.MAX_RUNS} runs",

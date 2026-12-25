@@ -146,7 +146,7 @@ class FollowTests(TaskCase):
     def wake_and_claim(self, task_id, worker="muse-1"):
         with mock.patch.object(gate, "WATCH_SECONDS", 0):
             watch = self.gate("watch", worker=worker)
-        self.assertEqual(watch.lines[0], "wake", watch.lines)
+        self.assertEqual(watch.lines[0][:6], "wake: ", watch.lines)
         self.assertEqual(self.gate(f"claim {task_id} 1", worker=worker).code, 0)
 
     def finish(self, task_id, status, worker="muse-1"):
@@ -204,7 +204,7 @@ class FollowTests(TaskCase):
         self.assertEqual(run.lines[:3], [f"id={task_id}", "worker=muse-1", "state=done"])
         self.assertIn("result=result.md", run.lines)
         self.assertIn("files=1 bytes=1", run.lines)
-        self.assertEqual((self.home / "got" / "out" / "out" / "r.txt").read_bytes(), b"R")
+        self.assertEqual((self.home / "got" / "out" / "r.txt").read_bytes(), b"R")
         self.assertEqual((self.home / "got" / "result.md").read_bytes(), b"result text")
         self.assertEqual(self.cli("fetch", task_id, "--to", str(self.home / "got")).code, 1, "not into a folder that has files")
 
@@ -344,7 +344,7 @@ class ProgramTests(PoolTestCase):
         # Write a fresh heartbeat via STOP-watch so submit sees muse-2 alive without sleeping 50 s.
         stop = self.home / "muse-pool" / "muse-2" / "STOP"
         stop.write_text("")
-        self.assertEqual(self.muse_gate("watch").stdout, b"silent\nthe owner stopped this worker\n")
+        self.assertEqual(self.muse_gate("watch").stdout, b"silent: the owner stopped this worker\n")
         stop.unlink()
         self.alive("muse-2")
         instructions = self.instructions("Write hello.\n")
@@ -352,10 +352,10 @@ class ProgramTests(PoolTestCase):
         task_id, worker = done.stdout.split()
         self.assertEqual(worker, "muse-2")
         watch = self.muse_gate("watch")
-        self.assertTrue(watch.stdout.startswith(b"wake\n"), watch.stdout)
+        self.assertTrue(watch.stdout.startswith(b"wake: "), watch.stdout)
         self.assertEqual(self.muse_gate(f"claim {task_id} 1").returncode, 0)
-        self.assertEqual(self.muse_gate(f"get {task_id} in.txt").stdout, b"hello")
-        self.assertEqual(self.muse_gate(f"put {task_id} out.txt 5", b"HELLO").returncode, 0)
+        self.assertEqual(self.muse_gate(f"get {task_id} in/in.txt").stdout, b"hello")
+        self.assertEqual(self.muse_gate(f"put {task_id} out/out.txt 5", b"HELLO").returncode, 0)
         self.assertEqual(self.muse_gate(f"finish {task_id} done 5", b"Done.").returncode, 0)
         self.assertEqual(self.muse_task("wait", task_id, "--timeout", "10").returncode, 0)
         done = self.muse_task("fetch", task_id, "--to", str(self.home / "result"))

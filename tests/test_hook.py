@@ -42,7 +42,7 @@ FAKE_MAC_SSH = """\
 printf '%s\\n' "$*" >> "$HOOK_CALLS"
 [ -n "${FAKE_MAC_FAIL:-}" ] && exit 255
 [ -n "${FAKE_MAC_REFUSE:-}" ] && { printf 'refused: %s\\n' "$FAKE_MAC_REFUSE" >&2; exit 2; }
-[ -n "${FAKE_MAC_SAYS:-}" ] && { printf '%s\\n' "$FAKE_MAC_SAYS"; exit 0; }
+[ -n "${FAKE_MAC_SAYS:-}" ] && { printf '%s\\n' "$FAKE_MAC_SAYS"; exit "${FAKE_MAC_CODE:-0}"; }
 SSH_ORIGINAL_COMMAND="$*" PYTHONPATH="$TEST_SITE" exec "$TEST_PYTHON" "$TEST_GATE" "$TEST_WORKER"
 """
 
@@ -186,6 +186,21 @@ class HookTests(HookCase):
         self.run_hook(FAKE_MAC_REFUSE="muse-2 is not a gate worker of this pool")
         self.assertEqual(self.one(), ("silent", "no answer from the owner's computer", {}))
 
+    def test_an_answer_that_did_not_come_whole_wakes_nobody(self):
+        """A connection that breaks in the middle of an answer: ssh exits with 255."""
+        for text in ("wake: A task from your owner's queue is ready. Run: ~/workspace/muse-pool/ga", "wake: ", "wake", "silent: no"):
+            with self.subTest(text=text):
+                self.run_hook(FAKE_MAC_SAYS=text, FAKE_MAC_CODE="255")
+                self.assertEqual(self.one(), ("silent", "no answer from the owner's computer", {}))
+                self.events.unlink()
+
+    def test_an_answer_it_does_not_know_wakes_nobody(self):
+        for text in ("wake", "wake: ", "Wake: up", "waken: up", "silent", "silent: ", "Last login: today\nwake: up"):
+            with self.subTest(text=text):
+                self.run_hook(FAKE_MAC_SAYS=text)
+                self.assertEqual(self.one(), ("silent", "no answer from the owner's computer", {}))
+                self.events.unlink()
+
     def test_allowance_command_failure_still_watches_and_wakes(self):
         self.put_task("muse-2", "task-one")
         self.run_hook(FAKE_ALLOWANCE_TEXT="", FAKE_ALLOWANCE_CODE="3")
@@ -203,10 +218,10 @@ class HookTests(HookCase):
 
     def test_text_with_quotes_and_dollar_signs_is_not_expanded(self):
         tricky = "he said 'hi' and \"$HOME\" and $(touch pwned) and `touch pwned`"
-        self.run_hook(FAKE_MAC_SAYS="silent\n" + tricky)
+        self.run_hook(FAKE_MAC_SAYS="silent: " + tricky)
         self.assertEqual(self.one(), ("silent", tricky, {}))
         self.events.unlink()
-        self.run_hook(FAKE_MAC_SAYS="wake\n" + tricky)
+        self.run_hook(FAKE_MAC_SAYS="wake: " + tricky)
         self.assertEqual(self.one(), ("wake", tricky, {}))
         self.assertEqual([str(path) for path in self.home.rglob("pwned")], [])
 
@@ -217,7 +232,7 @@ class HookTests(HookCase):
                                capture_output=True, text=True, env=self.base_env(), timeout=30)
         self.assertEqual(claim.returncode, 0, claim.stderr)
         name = "a 'quoted' \"$HOME\" $(touch pwned) `id`.txt"
-        put = subprocess.run([str(self.gate_bin), "put", "task-one", name, "5"],
+        put = subprocess.run([str(self.gate_bin), "put", "task-one", "out/" + name, "5"],
                              input=b"hello", capture_output=True, env=self.base_env(), timeout=30)
         self.assertEqual(put.returncode, 0, put.stderr)
         self.assertEqual((self.root / "claimed" / "task-one" / "out" / name).read_bytes(), b"hello")

@@ -56,7 +56,7 @@ Some steps belong to you, and your agent handles the rest.
 2. Sign in to the Muse account in a browser profile of its own, and paste [worker/setup-message.md](worker/setup-message.md) (with `muse-1` in place of `<worker>`) into Muse's chat.
 3. Approve Muse's device on your tailnet when it sends the approval link.
 4. Give Muse's public key to your agent (or pipe it into `muse-task init muse-1`), compare the fingerprint, and add the `restrict,command=...` line `muse-task init` prints to `~/.ssh/authorized_keys`.
-5. Send Muse your user name, tailnet address, and host key fingerprint. Approve the first tunnel request if Muse prompts you, and wait for Muse to report `silent` and a reason from `~/workspace/muse-pool/gate watch < /dev/null`.
+5. Send Muse your user name, tailnet address, and host key fingerprint. Approve the first tunnel request if Muse prompts you, and wait for Muse to report the answer of `~/workspace/muse-pool/gate watch < /dev/null`: `silent: ` and a reason.
 6. Send Muse one message asking it to install the hook (`muse-pool`, every 60 seconds, 180-second script timeout) using [worker/hook.sh](worker/hook.sh) as the script and [worker/charter.md](worker/charter.md) as the agent prompt.
 
 **Your agent does:**

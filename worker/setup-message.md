@@ -238,14 +238,14 @@ ssh-keygen -lf ~/workspace/ssh-mac/known_hosts
 ~/workspace/muse-pool/gate watch < /dev/null
 ```
 
-This waits up to 50 seconds when no task is waiting, then prints two lines: `silent` on line 1, and a reason on line 2
-(such as `no task is waiting`). Your key cannot run `whoami` or any other command: the gate answers `refused: unknown verb`
+This waits up to 50 seconds when no task is waiting, then prints one line: `silent: ` and a reason, such as
+`silent: no task is waiting`. Your key cannot run `whoami` or any other command: the gate answers `refused: unknown verb`
 to those, and that is right.
 
 ## Step 7: report, and stop
 
 Tell your owner, in one message: your worker name `<worker>`, your key's fingerprint, your tailnet device name and
-address, whether the host fingerprint matched, and the two lines `gate watch` printed. Then stop. Do not install a charter
+address, whether the host fingerprint matched, and the line `gate watch` printed. Then stop. Do not install a charter
 or a hook until your owner sends them and says to install them. Write one line in your memory that the connection was set
 up, with the date.
 

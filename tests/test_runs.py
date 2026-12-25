@@ -54,7 +54,7 @@ class StateRuleTests(RunsCase):
         self.assertEqual((state.wakes, state.count, state.unanswered), (0, 0, 0))
         self.assertFalse(state.working(T0))
         self.assertFalse(state.starting(T0))
-        self.assertEqual(state.next_wake(), 0.0)
+        self.assertFalse(state.resting(T0))
 
         # Woken at T0: starting until T0 + START_LIMIT (180s), not working.
         self.write_runs(folder, [(0, "woken")])
@@ -65,9 +65,8 @@ class StateRuleTests(RunsCase):
         self.assertFalse(state.starting(T0 + runs.START_LIMIT))
         self.assertFalse(state.working(T0 + 10))
 
-        # Started at T0 + 10: working until RUN_OVER (660s) after start when quiet.
+        # Started at T0 + 10: working until RUN_OVER (660s) after the start.
         self.write_runs(folder, [(0, "woken"), (10, "started")])
-        self.touch(folder, 10)
         state = runs.Runs(folder)
         self.assertEqual((state.wakes, state.count, state.unanswered), (1, 1, 0))
         self.assertFalse(state.starting(T0 + 10))
@@ -75,16 +74,36 @@ class StateRuleTests(RunsCase):
         self.assertTrue(state.working(T0 + 10 + runs.RUN_OVER - 1))
         self.assertFalse(state.working(T0 + 10 + runs.RUN_OVER))
 
-    def test_the_quiet_rule_after_660_seconds(self):
-        folder = self.make_task()
+    def test_a_script_that_a_run_left_behind_does_not_keep_the_run_going(self):
+        """Muse cut the run off, and a loop that it started in the background still calls `gate touch` every minute."""
+        folder = self.make_task(deadline=iso_at(3000))
         self.write_runs(folder, [(0, "woken"), (0, "started")])
-        # Touched at 600s: at 660s it was touched 60s ago (< 120s QUIET), so still working.
-        self.touch(folder, 600)
-        state = runs.Runs(folder)
-        self.assertTrue(state.working(T0 + runs.RUN_OVER))
-        self.assertTrue(state.working(T0 + 600 + runs.QUIET - 1))
-        # At 600 + 120 = 720s: both past 660s and quiet for 120s -> over.
-        self.assertFalse(state.working(T0 + 600 + runs.QUIET))
+        self.touch(folder, runs.RUN_OVER - 1)
+        with mock.patch.object(config, "now_utc", return_value=at(runs.RUN_OVER)):
+            self.assertEqual(runs.next_run(self.root, T0 + runs.RUN_OVER), ("task-one", 2))
+        self.touch(folder, 3000)
+        runs.settle(self.root, T0 + 3000)
+        self.assertEqual((self.root / "failed" / "task-one" / "status").read_text(), "failed\n")
+
+    def test_a_time_from_a_clock_that_was_wrong_holds_nothing_up(self):
+        """The clock was a year ahead when these lines were written, and has been set right since."""
+        year = 365 * 86400
+        for entries in ([(year, "woken")], [(year, "woken"), (year, "started")], [(year, "woken")] * 5):
+            with self.subTest(entries=len(entries)):
+                folder = self.make_task(f"task-{len(entries)}")
+                self.write_runs(folder, entries)
+                state = runs.Runs(folder)
+                self.assertEqual((state.working(T0), state.starting(T0), state.resting(T0)), (False, False, False))
+                with mock.patch.object(config, "now_utc", return_value=BASE):
+                    self.assertEqual(runs.next_run(self.root, T0), (f"task-{len(entries)}", state.wakes + 1))
+                runs.end(self.root, "claimed", folder.name, "failed", "the test is over")
+
+        # A clock that went back by a few seconds changes nothing: the agent that has just started keeps the task.
+        folder = self.make_task("task-near")
+        self.write_runs(folder, [(0, "woken"), (0, "started")])
+        self.assertTrue(runs.Runs(folder).working(T0 - 5))
+        self.assertTrue(runs.Runs(folder).working(T0 - runs.CLOCK_SLACK + 1))
+        self.assertFalse(runs.Runs(folder).working(T0 - runs.CLOCK_SLACK))
 
     def test_malformed_and_oversized_runs_files_are_ignored_safely(self):
         folder = self.make_task()
@@ -104,9 +123,10 @@ class StateRuleTests(RunsCase):
             self.write_runs(folder, entries)
             state = runs.Runs(folder)
             self.assertEqual(state.unanswered, count)
-            self.assertEqual(state.next_wake(), T0 + count * 10 + wait)
+            self.assertTrue(state.resting(T0 + count * 10 + wait - 1))
+            self.assertFalse(state.resting(T0 + count * 10 + wait))
 
-        # In next_run: before next_wake it waits, at next_wake it wakes again.
+        # In next_run: it waits while the wakes rest, and then wakes again.
         self.write_runs(folder, [(0, "woken"), (180, "woken")])
         with mock.patch.object(config, "now_utc", return_value=at(539)):
             task_id, reason = runs.next_run(self.root, T0 + 539)

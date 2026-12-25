@@ -392,11 +392,11 @@ class SubmitGateTests(PoolTestCase):
         done = self.submit(inputs=[str(self.file("big.bin", data)), str(self.file("d/x y.txt", b"spaces"))], title="Round trip")
         with mock.patch.object(gate, "WATCH_SECONDS", 0):
             watch = self.gate("watch", worker="muse-1")
-        self.assertEqual(watch.lines[0], "wake")
+        self.assertEqual(watch.lines[0][:6], "wake: ")
         run = self.gate(f"claim {done['id']} 1", worker="muse-1")
         self.assertEqual(run.code, 0, run.err)
-        self.assertIn(f"big.bin\t{len(data)} bytes\tsha256 {hashlib.sha256(data).hexdigest()}", run.lines)
-        self.assertEqual(self.gate(f"get {done['id']} big.bin", worker="muse-1").out, data)
+        self.assertIn(f"in/big.bin\t{len(data)} bytes\tsha256 {hashlib.sha256(data).hexdigest()}", run.lines)
+        self.assertEqual(self.gate(f"get {done['id']} in/big.bin", worker="muse-1").out, data)
 
     def test_ids_are_made_up_in_a_known_shape_and_do_not_repeat(self):
         ids = {self.submit(now=NOW)["id"] for _ in range(20)}
@@ -595,7 +595,7 @@ class TaskStateTests(PoolTestCase):
 
     def wake_and_claim(self, task_id="task-one"):
         with mock.patch.object(gate, "WATCH_SECONDS", 0):
-            self.assertEqual(self.gate("watch").lines[0], "wake")
+            self.assertEqual(self.gate("watch").lines[0][:6], "wake: ")
         self.assertEqual(self.gate(f"claim {task_id} 1").code, 0)
 
     def test_a_gate_task_is_waiting_then_claimed_then_what_it_ended_with(self):
@@ -783,7 +783,7 @@ class FetchTests(PoolTestCase):
     def finished(self, task_id="task-one", status="done", outputs=None):
         self.put_task("muse-2", task_id, where="claimed")
         for relative, data in (outputs if outputs is not None else {"video.mp4": b"V" * 10, "notes/a.txt": b"a"}).items():
-            self.assertEqual(self.gate_put(f"{task_id} {relative}", data).code, 0)
+            self.assertEqual(self.gate_put(f"{task_id} out/{relative}", data).code, 0)
         if status in gate.AGENT_STATUSES:
             self.gate_finish(f"{task_id} {status}", b"The result.\n")
         else:
@@ -888,7 +888,7 @@ class CancelTests(PoolTestCase):
         self.assertEqual((done["was"], done["result"]), ("claimed", "cancel requested"))
         self.assertTrue((folder / "cancel").is_file())
         self.assertEqual(self.gate("touch task-one").lines, ["cancel=yes"])
-        self.assertIn("cancel=yes", self.gate_put("task-one a.txt", b"x").text)
+        self.assertIn("cancel=yes", self.gate_put("task-one out/a.txt", b"x").text)
         self.gate_finish("task-one cancelled", b"stopped")
         self.assertFalse((self.root / "done" / "task-one" / "cancel").exists())
         self.assertEqual(pool.task_info(self.workers, "task-one")["state"], "cancelled")
@@ -902,6 +902,20 @@ class CancelTests(PoolTestCase):
             pool.cancel(self.workers, "task-none")
         with self.assertRaises(paths.Refused):
             pool.cancel(self.workers, "Bad Id")
+
+    def test_an_agent_that_starts_at_the_same_moment_gets_the_marker(self):
+        """The task was only woken when the cancel began, and an agent claimed it before the cancel had the queue's lock."""
+        folder = self.put_task("muse-2", "task-one", where="claimed")
+        write_runs(folder, [(config.now_utc(), "woken")])
+        done = []
+        thread = threading.Thread(target=lambda: done.append(pool.cancel(self.workers, "task-one")))
+        with runs.locked(self.root):
+            thread.start()
+            time.sleep(0.2)
+            runs.note(folder, "started")
+        thread.join(30)
+        self.assertEqual((done[0]["was"], done[0]["result"]), ("claimed", "cancel requested"))
+        self.assertTrue((folder / "cancel").is_file())
 
     def test_a_worker_that_claims_at_the_same_moment_is_handled(self):
         self.put_task("muse-2", "task-one", inputs={"a": b"1"})

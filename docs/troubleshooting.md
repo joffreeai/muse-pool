@@ -19,8 +19,9 @@
 | `refused: unknown verb` | The worker sent a command outside the six verbs | Expected behavior for a restricted key; use only the six gate verbs |
 | `refused: another agent was woken for this task after you` | An agent from an earlier wake tried to claim after a newer wake took over | Expected behavior; the late agent ends its run and the newer run proceeds |
 | `error: only 1000 of 5000 bytes came` | The connection broke in the middle of a file, or the agent gave a wrong size | Nothing: the gate kept nothing of it, and the agent sends the file again |
+| `refused: the path starts with out/` (or `in/`) | The agent named a file without its folder | Nothing: the agent sends it again as `out/<path>`, the name the task gives it |
 | `refused: the worker's queue is not set up` | A queue folder is missing | Run `muse-task init <worker>` |
-| Extra text before `wake`/`silent`, or corrupt `get` bytes | A shell startup file (`~/.zshenv` for zsh, `~/.bashrc` for bash) prints text in non-interactive shells | Guard output behind an interactive shell check, or run the pool under a clean user account |
+| Extra text before `wake: ` or `silent: ` (the hook then says `no answer from the owner's computer`), or corrupt `get` bytes | A shell startup file (`~/.zshenv` for zsh, `~/.bashrc` for bash) prints text in non-interactive shells | Guard output behind an interactive shell check, or run the pool under a clean user account |
 
 ### Mail workers
 

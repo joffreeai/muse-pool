@@ -2,7 +2,7 @@
 # Muse runs this every minute. It asks the owner's computer whether a task is ready, and wakes Muse only when one is.
 # With the question goes what `subscription-status status` prints, so that the owner sees how much allowance is left.
 # Everything else is decided on the owner's computer, so this script should not need to change.
-set -u -o pipefail
+set -u
 source "$HATCH_HOOK_RUNTIME"
 
 if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
@@ -10,12 +10,12 @@ if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
   exit 0
 fi
 
-answer="$(timeout 20 subscription-status status 2>/dev/null | timeout 90 "$HOME/workspace/muse-pool/gate" watch 2>/dev/null)"
-word="${answer%%$'\n'*}"
-text="${answer#*$'\n'}"
+allowance="$(timeout 20 subscription-status status 2>/dev/null)"
+# Exit code 0 means that the whole answer came. A connection that breaks gives another code.
+answer="$(timeout 120 "$HOME/workspace/muse-pool/gate" watch 2>/dev/null <<< "$allowance")" || answer=""
 
-case "$word" in
-  wake)   wake "$text" '{}' ;;
-  silent) silent "$text" '{}' ;;
-  *)      silent "no answer from the owner's computer" '{}' ;;
+case "$answer" in
+  "wake: "?*)   wake "${answer#wake: }" '{}' ;;
+  "silent: "?*) silent "${answer#silent: }" '{}' ;;
+  *)            silent "no answer from the owner's computer" '{}' ;;
 esac

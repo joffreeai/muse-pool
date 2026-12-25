@@ -11,18 +11,19 @@ verb's words after its name: `muse-gate muse-1 claim <id>`. Every verb stays ins
 tasks:
 
     watch                 the hook's question: is there work? Reads the allowance text from stdin and writes the
-                          heartbeat, then waits up to 50 s for a task. Prints `wake` or `silent`, then the reason
+                          heartbeat, then waits up to 50 s for a task. Prints `wake: ` or `silent: ` and a text
     claim <id> <number>   start the run that the wake with this number asked for: print how to work, the task's files,
                           and the task
-    get <id> <path>       stream an input file, in/<path>
-    put <id> <path> <bytes>
-                          read stdin into out/<path>: 1 GiB a file, 2 GiB and 1000 files a task
+    get <id> in/<path>    stream an input file
+    put <id> out/<path> <bytes>
+                          read stdin into an output file: 1 GiB a file, 2 GiB and 1000 files a task
     touch <id>            say that the agent still works on the task; learn whether it was cancelled
     finish <id> <status> <bytes>
                           read the result from stdin; move the task to done/ or failed/
 
 `<bytes>` is the size of what the agent sends. A connection that breaks looks like the end of the file here, so without the
-size half a file would count as a whole one.
+size half a file would count as a whole one. A file has one name everywhere, the one that the task gives it: `in/...` or
+`out/...`.
 
 `runs.py` decides which task `watch` wakes the agent for. Exit 0: done. Exit 2, `refused: <reason>` on stderr: the request
 breaks a rule, or names nothing there is. Exit 1, `error: <reason>`: something failed on this computer, or not all of a
@@ -152,10 +153,8 @@ class Gate:
                 return self.answer("silent", "the owner stopped this worker")
             ends = time.monotonic() + WATCH_SECONDS
             while True:
-                try:
+                with runs.locked(self.root):
                     task_id, found = runs.next_run(self.root, time.time())
-                except FileNotFoundError:            # the owner took the task back at the same moment
-                    task_id, found = None, "no task is waiting"
                 if task_id:
                     self.log["id"] = task_id
                     return self.answer("wake", f"A task from your owner's queue is ready. Run: {GATE} claim {task_id} {found}")
@@ -167,8 +166,7 @@ class Gate:
             os.close(lock)
 
     def answer(self, word, text):
-        self.say(word)
-        self.say(text)
+        self.say(f"{word}: {text}")
 
     def keep_allowance(self, data):
         """What the worker's own allowance command printed, as the report `muse-task` reads (`status.json`)."""
@@ -186,18 +184,21 @@ class Gate:
         if len(args) != 2:
             raise Refused("claim takes a task id and a number: run the command that the wake gave you, as it is")
         task_id = self.one_id(args[:1], "claim")
-        task = self.claimed(task_id)
-        run, cut = runs.start(task, args[1])
+        with runs.locked(self.root):
+            task = self.claimed(task_id)
+            run, cut = runs.start(task, args[1])
+            mark_touched(task)
         try:
             with paths.open_regular(task / "task.md", "task.md") as stream:
                 text = stream.read(config.MAX_TEXT + 1)
-            inputs, sent = self.manifest(task / "in"), self.manifest(task / "out")
+            inputs, sent = self.manifest(task, "in"), self.manifest(task, "out")
             if len(text) > config.MAX_TEXT:
                 raise Refused("its text is over 1 MiB")
         except (Refused, FileNotFoundError):
-            runs.end(self.root, "claimed", task_id, "invalid", "its files could not be read")
+            with runs.locked(self.root):
+                self.claimed(task_id)
+                runs.end(self.root, "claimed", task_id, "invalid", "its files could not be read")
             raise Refused("the task cannot be read, and is ended: end your run") from None
-        mark_touched(task)
         self.say(f"Task {task_id}. This is run {run} of at most {runs.MAX_RUNS}. It is {config.iso()} now, and Muse cuts "
                  f"this run off at about {config.iso(datetime.fromtimestamp(cut, timezone.utc))}.")
         self.say("")
@@ -208,8 +209,8 @@ class Gate:
         self.say("")
         self.stdout.write(text if text.endswith(b"\n") else text + b"\n")
 
-    def manifest(self, folder):
-        return [(relative, size, paths.sha256_of(path)) for relative, path, size in paths.files_under(folder)]
+    def manifest(self, task, folder):
+        return [(f"{folder}/{relative}", size, paths.sha256_of(path)) for relative, path, size in paths.files_under(task / folder)]
 
     def say_files(self, title, files):
         self.say(f"# {title}")
@@ -225,7 +226,7 @@ class Gate:
             raise Refused("get takes a task id and a path")
         task_id = check_id(args[0])
         self.log["id"], self.log["relpath"] = task_id, args[1]      # logged even when refused: what a key tried
-        parts = split_relpath(args[1])
+        parts = below("in", args[1])
         task = self.claimed(task_id)
         path = paths.walk_to_file(task / "in", parts)
         mark_touched(task)
@@ -245,42 +246,50 @@ class Gate:
             raise Refused("put takes a task id, a path, and the file's size in bytes")
         task_id = check_id(args[0])
         self.log["id"], self.log["relpath"] = task_id, args[1]
-        parts = split_relpath(args[1])
+        parts = below("out", args[1])
         size = self.size_given(args[2])
-        relpath = "/".join(parts)
-        task = self.claimed(task_id)
-        outputs = task / "out"
-        # Everything that could stand in the way is checked before a byte is read.
-        exists, existing_size = self.check_output_path(outputs, parts)
-        files = paths.files_under(outputs, "the task's output files")
-        if not exists and len(files) >= MAX_FILES:
-            raise Refused(f"the task already has {MAX_FILES} output files")
-        used = sum(size for _, _, size in files) - existing_size
-        room = min(MAX_FILE, MAX_TASK - used)
-        if room <= 0:
-            raise Refused("the task's output files are already over 2 GiB")
-        if size > room:
-            raise Refused(f"the file is over {room} bytes ({'1 GiB a file' if room == MAX_FILE else '2 GiB a task'})")
-        scratch = self.scratch_folder(task)
-        temp = paths.temp_name(scratch, "put")
+        with runs.locked(self.root):                    # what could stand in the way is found before a byte is read
+            temp, handle = self.make_room(self.claimed(task_id), parts, size)
         digest = hashlib.sha256()
-        handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(handle, "wb") as stream:
                 def keep(chunk):
                     digest.update(chunk)
                     stream.write(chunk)
                 self.receive(size, keep)
-            folder = self.output_folder(outputs, parts[:-1])
-            os.replace(temp, folder / parts[-1])      # the file arrives whole, or not at all
+            with runs.locked(self.root):
+                task = self.claimed(task_id)            # it may have ended meanwhile
+                folder = self.output_folder(task / "out", parts[:-1])
+                os.replace(temp, folder / parts[-1])    # the file arrives whole, or not at all
+                mark_touched(task)
         except BaseException:
             try:
                 os.unlink(temp)
             except OSError:
                 pass
             raise
-        mark_touched(task)
-        self.say(f"put={relpath} bytes={size} sha256={digest.hexdigest()} cancel={self.cancelled(task)}")
+        self.say(f"put={args[1]} bytes={size} sha256={digest.hexdigest()} cancel={self.cancelled(task)}")
+
+    def make_room(self, task, parts, size):
+        """Check that a file of this size may go to out/<parts>, and open a temporary file for it that has its size already:
+        so files that come at the same moment count in full. Returns the temporary file's path and its open handle."""
+        exists, existing_size = self.check_output_path(task / "out", parts)
+        scratch = self.scratch_folder(task)
+        tag = hashlib.sha256("/".join(parts).encode("utf-8")).hexdigest()[:16]
+        for earlier in scratch.glob(f".{tag}.*"):       # this file is sent again: a broken connection can hang for hours
+            earlier.unlink()
+        files = paths.files_under(task / "out", "the task's output files") + paths.files_under(scratch, "the files on their way")
+        if not exists and len(files) >= MAX_FILES:
+            raise Refused(f"the task already has {MAX_FILES} output files")
+        room = min(MAX_FILE, MAX_TASK - sum(length for _, _, length in files) + existing_size)
+        if room <= 0:
+            raise Refused("the task's output files are already over 2 GiB")
+        if size > room:
+            raise Refused(f"the file is over {room} bytes ({'1 GiB a file' if room == MAX_FILE else '2 GiB a task'})")
+        temp = paths.temp_name(scratch, tag)
+        handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.ftruncate(handle, size)
+        return temp, handle
 
     def check_output_path(self, outputs, parts):
         """Refuse a path whose folders or file would be a symlink or the wrong kind.
@@ -352,20 +361,18 @@ class Gate:
         if size > MAX_RESULT:
             raise Refused(f"the result is over {MAX_RESULT} bytes: put the long part in a file, with `put`")
         place = runs.place_of(status)
-        self.queue_folder(place)
-        target = self.root / place / task_id
-        if os.path.lexists(self.root / "claimed" / task_id):
-            task = self.claimed(task_id)
-        elif self.ended_with(target, status):
+        target = self.queue_folder(place) / task_id
+        if not os.path.lexists(self.root / "claimed" / task_id) and self.ended_with(target, status):
             self.say(f"finished={task_id} status={status} already=yes")           # a retry after a lost answer
             return
-        else:
-            raise Refused("you do not have this task: it has ended, or was taken back. End your run")
-        if os.path.lexists(target):
-            raise Refused(f"a task with this id is already in {place}/")
+        self.claimed(task_id)
         chunks = []
         self.receive(size, chunks.append)
-        runs.close(self.root, task, status, b"".join(chunks))
+        with runs.locked(self.root):
+            task = self.claimed(task_id)                # it may have ended meanwhile
+            if os.path.lexists(target):
+                raise Refused(f"a task with this id is already in {place}/")
+            runs.close(self.root, task, status, b"".join(chunks))
         self.say(f"finished={task_id} status={status}")
 
     def ended_with(self, folder, status):
@@ -374,6 +381,15 @@ class Gate:
                 return stream.read(64).decode("utf-8", "replace").strip() == status
         except (Refused, OSError):
             return False
+
+
+def below(folder, path):
+    """The parts of a file's path below in/ or out/. A path without that folder is refused: the same file would have two
+    names, and `out/notes.txt` could end up in out/out/."""
+    first, _, rest = path.partition("/")
+    if first != folder:
+        raise Refused(f"the path starts with {folder}/, as in {folder}/notes.txt")
+    return split_relpath(rest)
 
 
 def guide():

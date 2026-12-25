@@ -23,7 +23,7 @@ You need a computer that stays on with an SSH server (on macOS: System Settings,
    ```
    Compare the fingerprint `muse-task` prints with the one Muse showed. Add the `restrict,command=...` line to `~/.ssh/authorized_keys`. `muse-task` refuses private keys and never edits `~/.ssh`.
 6. **Send Muse your host details.** Give Muse three values: your user name on your computer, its tailnet address, and its SSH host key fingerprint from `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Muse installs `~/workspace/ssh-mac/proxy_connect.py`, `~/workspace/ssh-mac/mac-ssh.sh`, and `~/workspace/muse-pool/gate`, pins your host key after checking the fingerprint, and runs `~/workspace/muse-pool/gate watch < /dev/null` once.
-7. **Check the test answer.** Muse reports the two lines `gate watch` printed: `silent` on line 1, and a reason on line 2 (such as `no task is waiting`), after up to 50 seconds. If it failed, see [docs/troubleshooting.md](troubleshooting.md).
+7. **Check the test answer.** Muse reports the line `gate watch` printed after up to 50 seconds: `silent: ` and a reason, such as `silent: no task is waiting`. If it failed, see [docs/troubleshooting.md](troubleshooting.md).
 8. **Send the second message (hook and charter).** Ask Muse to create one hook with these exact settings:
    - **Name:** `muse-pool`
    - **Schedule:** every 60 seconds
@@ -67,14 +67,16 @@ A worker sends one verb per SSH call. The gate reads the verb from `$SSH_ORIGINA
 
 | Verb | Does | Prints |
 |---|---|---|
-| `watch` | Reads raw `subscription-status status` output from stdin into `status.json`, writes `.alive`, and waits up to 50 seconds for a ready task | Two lines: `wake` and the `claim` command to run, or `silent` and a reason |
-| `claim <id> <number>` | Starts the run for wake `<number>` (refusing older wake numbers; repeating the same wake number adds no run) | Run header, `worker/how-to-work.md` (with `<id>` filled in), input manifest, already-sent output manifest, and `task.md` last |
-| `get <id> <path>` | Streams one input file, `in/<path>` | The file's exact bytes |
-| `put <id> <path> <bytes>` | Writes stdin into `out/<path>`, whole or not at all: when anything but `<bytes>` bytes comes, it keeps nothing and exits 1 | `put=<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
-| `touch <id>` | Marks the task active and checks for cancellation | `cancel=no` or `cancel=yes` |
+| `watch` | Reads raw `subscription-status status` output from stdin into `status.json`, writes `.alive`, and waits up to 50 seconds for a ready task | One line: `wake: ` and the `claim` command to run, or `silent: ` and a reason |
+| `claim <id> <number>` | Starts the run for wake `<number>` (refusing older wake numbers; repeating the same wake number adds no run) | Run header, `worker/how-to-work.md` (with `<id>` filled in), the list of input files, the list of output files sent so far, and `task.md` last |
+| `get <id> in/<path>` | Streams one input file | The file's exact bytes |
+| `put <id> out/<path> <bytes>` | Writes stdin into one output file, whole or not at all: when anything but `<bytes>` bytes comes, it keeps nothing and exits 1 | `put=out/<path> bytes=<n> sha256=<hex> cancel=no\|yes` |
+| `touch <id>` | Asks whether the task was cancelled, and shows you that the agent is at work (`age=` in `muse-task status`). It does not make a run longer | `cancel=no` or `cancel=yes` |
 | `finish <id> <status> <bytes>` | Writes stdin (exactly `<bytes>` bytes) into `result.md`, records `<status>`, and moves the task to `done/` or `failed/` | `finished=<id> status=<status>` (or `already=yes` on a retry) |
 
-A connection that breaks in the middle of a file looks like the end of that file to the gate. That is why `put` and `finish` take the size: `"$(wc -c < 'FILE')"`.
+A connection that breaks in the middle of a file looks like the end of that file to the gate. That is why `put` and `finish` take the size: `"$(wc -c < 'out/NAME')"`.
+
+A file has one name everywhere: `in/...` for an input file and `out/...` for an output file, in the task's text, in the lists that `claim` prints, and in the commands. `get` and `put` refuse a path without that folder.
 
 ## Statuses and limits
 
@@ -87,14 +89,14 @@ Limits:
 
 - Task and worker ids: `[a-z0-9][a-z0-9-]{2,63}`.
 - Relative paths in `in/` and `out/`: at most 8 levels deep and 255 bytes, with no `..`, empty segment, or control character. Symlinks are never followed.
-- File sizes and counts: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task, 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 4 KiB for the allowance text piped to `watch`, and 4096 bytes for `$SSH_ORIGINAL_COMMAND`.
-- Run timing: Muse cuts an agent run off after 10 minutes (`600` seconds; considered over after 660 seconds and 120 seconds quiet). Each task gets at most 6 runs. An unanswered wake repeats after 3 minutes (180 seconds), doubling each time. A worker whose hook has been quiet for 5 minutes (300 seconds) or whose agent left two or more wakes unanswered is passed over.
+- File sizes and counts: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task (files still on their way count in full), 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 4 KiB for the allowance text piped to `watch`, and 4096 bytes for `$SSH_ORIGINAL_COMMAND`.
+- Run timing: Muse cuts an agent run off after 10 minutes (`600` seconds; `muse-pool` counts it as over 660 seconds after its claim). Each task gets at most 6 runs. An unanswered wake repeats after 3 minutes (180 seconds), doubling each time. A worker whose hook has been quiet for 5 minutes (300 seconds) or whose agent left two or more wakes unanswered is passed over.
 
 ## The worker's files
 
 - `worker/charter.md`: the prompt for the woken agent. It tells Muse to run the `claim` command and states the fixed limits no task can widen.
 - `worker/how-to-work.md`: the step-by-step work guide. `muse-gate claim` prints it from your computer on every run, so edits take effect without changing anything on the worker.
-- `worker/hook.sh`: the 1-minute hook script. It pipes `subscription-status status` into `~/workspace/muse-pool/gate watch` and passes the two-line `wake` or `silent` answer to Muse's hook runtime. All scheduling, run counting, and allowance parsing happen on your computer.
+- `worker/hook.sh`: the 1-minute hook script. It sends what `subscription-status status` prints to `~/workspace/muse-pool/gate watch`, and passes the one-line answer (`wake: ...` or `silent: ...`) to Muse's hook runtime. An answer that did not come whole wakes nobody. All scheduling, run counting, and allowance parsing happen on your computer.
 - `worker/gate`: the worker's small Python wrapper around `~/workspace/ssh-mac/mac-ssh.sh`. It quotes every argument cleanly with `shlex.join`.
 - `worker/mac-ssh.sh` and `worker/proxy_connect.py`: the SSH wrapper and Tailscale proxy relay, installed by `worker/setup-message.md`.
 

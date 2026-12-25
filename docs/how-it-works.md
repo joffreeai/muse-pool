@@ -28,7 +28,7 @@ It is not for work that needs your accounts, private files, or live back-and-for
 | `worker/setup-message.md` | The worker | First setup message for a new queue worker |
 | `worker/charter.md` | The worker | The fixed limits and wake prompt for a queue worker |
 | `worker/how-to-work.md` | Your computer -> worker | The step-by-step task guide printed by `muse-gate claim` on every run |
-| `worker/hook.sh` | The worker | The 1-minute hook script: pipes `subscription-status status` to `gate watch` and passes `wake` or `silent` to Muse |
+| `worker/hook.sh` | The worker | The 1-minute hook script: sends what `subscription-status status` prints to `gate watch`, and passes its one-line answer (`wake: ...` or `silent: ...`) to Muse |
 | `worker/gate` | The worker | Small wrapper around `mac-ssh.sh` that quotes arguments cleanly |
 | `worker/mac-ssh.sh`, `worker/proxy_connect.py` | The worker | SSH wrapper and Tailscale proxy relay, carried inside `worker/setup-message.md` |
 | `worker/mail-protocol.md` | The worker, by email | Rules placed at the top of every mail task email |
@@ -55,7 +55,8 @@ tmp/               tasks being staged before atomic rename into inbox/
 .alive             the heartbeat: UTC timestamp of the last watch, and "ok" or "stopped"
 status.json        the allowance report parsed from the last watch's stdin
 .watch.lock        file lock ensuring only one watch runs at a time
-STOP               optional file you create to stop the worker; watch answers "silent"
+.lock              file lock that muse-gate and muse-task hold while they check how a task stands and change it
+STOP               optional file you create to stop the worker: watch then answers "silent: the owner stopped this worker"
 ```
 
 A task folder moves between `tmp/`, `inbox/`, `claimed/`, `done/`, and `failed/` by atomic `rename`. `task.md` starts with YAML front matter followed by your instructions:
@@ -76,11 +77,12 @@ title: "Narrate the intro"
 
 `muse_pool/runs.py` decides on your computer which task runs next, when a run is over, and when a task ends. The worker's hook does no scheduling.
 
-- **One task at a time, oldest first:** `watch` picks the oldest task in `inbox/` (by `task.md` modification time, then id), moves it to `claimed/`, appends `<time> woken` to `claimed/<id>/runs`, and prints `wake` with `~/workspace/muse-pool/gate claim <id> <number>`.
+- **One task at a time, oldest first:** `watch` picks the oldest task in `inbox/` (by `task.md` modification time, then id), moves it to `claimed/`, appends `<time> woken` to `claimed/<id>/runs`, and prints `wake: ` with the command for the agent, `~/workspace/muse-pool/gate claim <id> <number>`.
 - **Wake numbers:** `<number>` is the wake's count. `claim` appends `<time> started` to `runs` and returns the guide, file lists, and task. An agent answering an older wake number is refused; the same agent may repeat `claim` with the current wake number without adding another run.
-- **10-minute runs and continuation:** Muse stops an agent run 10 minutes (`600` seconds) after it starts without warning. A started run counts as over once 660 seconds have passed since its claim and the agent has made no `gate` call (`claim`, `get`, `put`, `touch`) for 120 seconds. If the task has not ended, the next `watch` wakes a new run so the agent can resume from its own `notes.md` and the files already in `out/`.
+- **10-minute runs and continuation:** Muse stops an agent run 10 minutes (`600` seconds) after it starts without warning. So a started run counts as over 660 seconds after its claim, even when a background script that the run left behind still calls `gate`. If the task has not ended, the next `watch` wakes a new run so the agent can resume from its own `notes.md` and the files already in `out/`.
 - **Unanswered wakes back off:** If no agent claims within 3 minutes (`180` seconds) of a wake, `watch` sends a new wake with the next number. Each further unanswered wake waits twice as long (3 minutes, 6 minutes, 12 minutes, and so on).
 - **Run limit and deadlines:** After 6 runs have ended without finishing, or when a task's deadline passes once no agent is working on it, `runs.settle` ends the task automatically (`failed` in `failed/`, or `expired` in `failed/` if the deadline passed while still in `inbox/`). Any files already sent via `put` stay in `out/`, and `result.md` lists them.
+- **Two programs, one lock:** `muse-gate` and `muse-task` can both be at work on a queue. Each holds the queue's `.lock` for the moment in which it checks how a task stands and changes it, so a late claim cannot meet a new wake, and a cancel cannot meet a claim. No lock is held while a file or a result is still coming.
 - **Automatic settling:** Both `muse-gate watch` and `muse-task` (`status`, `wait`, `fetch`) run `runs.settle`, so `wait` returns on its own even if a worker's hook stops.
 
 ## Choosing a worker
