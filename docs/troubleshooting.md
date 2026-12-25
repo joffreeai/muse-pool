@@ -31,7 +31,7 @@
 | `the task's email could not be sent` | `password_command` failed, SMTP login failed, or non-465 port lacks STARTTLS | Test `<command> > /dev/null && echo works`, verify `smtp` and `login`, or create a new app password |
 | `note=the mailbox of <worker> could not be read` | Same causes for IMAP | Check `imap`, `login`, `folder`, and the app password; `wait` keeps retrying |
 | `note=ignored 1 message that failed authentication` | `auth_server` mismatch, failed DKIM/DMARC, or forged reply | Compare the topmost `Authentication-Results:` header's server name with `auth_server` |
-| A mail task stays `waiting` or `claimed` | Muse has not replied yet (often 20+ minutes), is waiting for your approval of its reply in the Muse app (a request lapses after about 30 minutes), sender is unverified, or reply landed in another folder | Check the Muse app for approvals, verify sender in Muse Mail settings, and check `folder` |
+| A mail task stays `waiting` or `claimed` | Muse has not replied yet (often 20+ minutes), is waiting for your approval of its reply in the Muse app (a request lapses after about 30 minutes), needed more than 10 minutes and was stopped, sender is unverified, or reply landed in another folder | Check the Muse app for approvals. If a request lapsed, ask Muse in its chat to send the reply again. If the job was too long, split it. Verify sender in Muse Mail settings, and check `folder` |
 | `result.md` starts with `muse-task: the reply had no status line` | Muse's reply omitted `status: <word>` | Task counts as `failed`; inspect `result.md` and resubmit if needed |
 | `its email would be over 24 MB` | Zipped inputs exceed about 18 MB | Shrink inputs or send the task to a queue worker (`--worker <gate-worker>`) |
 
@@ -45,6 +45,6 @@
 - POSIX only (macOS or Linux); Windows is not supported natively (WSL is untested). Python 3.9+ standard library only on your computer; the worker needs `bash`, `python3`, `ssh`, and `timeout` (present on Muse cloud computers).
 - Queue tasks: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task, 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 8 path levels, and 255 bytes per relative path.
 - Queue runs: one task per worker at a time; Muse cuts runs off at 10 minutes; up to 6 runs per task; unanswered wakes back off starting at 3 minutes. The pool is for jobs of minutes, not seconds.
-- Mail tasks: whole email at most 24 MB (inputs about 18 MB zipped); protocol asks Muse for at most 20 MB of reply files; `muse-task` skips replies over 35 MB and keeps at most 1000 files and 35 MB per reply; scans at most 20 replies among the newest 2000 messages and 16 KiB of headers per message.
+- Mail tasks: one run of about 10 minutes, with no second one: Muse stops a longer job without a reply or an error; whole email at most 24 MB (inputs about 18 MB zipped); protocol asks Muse for at most 20 MB of reply files; `muse-task` skips replies over 35 MB and keeps at most 1000 files and 35 MB per reply; scans at most 20 replies among the newest 2000 messages and 16 KiB of headers per message.
 - No priorities, automatic retries after failure, or task schedules. A failed task is yours to submit again.
 - `muse-pool` cannot predict how much allowance a task will consume; it passes over a worker at 95% weekly usage based on the worker's report.

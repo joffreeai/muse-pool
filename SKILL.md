@@ -91,6 +91,7 @@ Use this when the user cannot let Muse reach their computer over SSH. Steps 2 to
 
 - **Complete.** The worker sees only the task and its input files. State what to make, the format, each output file path, and what `result.md` must say.
 - **Small and checkable.** One job per task. State how to verify the output, such as "a 30 second MP3 named `intro.mp3` in `out/`".
+- **Under 10 minutes, for a mail worker.** Muse stops a run about 10 minutes after it starts. A queue task then gets another run, but a mail task does not: no reply comes, and no error. Split a longer job (one video clip a task, for example), or give it to a queue worker.
 - **Only what it needs.** Everything in a task goes to Meta's servers (and through your mail provider for mail workers). Put no passwords, tokens, keys, private files, or personal data in a task.
 - **Keep Meta's marks.** Muse's terms keep Meta's watermarks and metadata on what it makes. Never ask a worker to remove them or hide that output is AI-made.
 - **Nothing that needs approval.** A worker acts only inside its task. Handle payments, new accounts, posts, or messages yourself.
