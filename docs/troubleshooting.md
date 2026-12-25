@@ -2,47 +2,51 @@
 
 ## Troubleshooting
 
+### Queue workers and pool
+
+| You see | Likely cause | Do |
+|---|---|---|
+| `there is no settings file` | No worker has been added yet | Add one with `muse-task init`: see [docs/queue-workers.md](queue-workers.md#set-up-a-worker) |
+| `no worker can take a task now` | Every worker is disabled, stopped, quiet, failing to start, over 95%, or (for mail) unable to send the email | Read the per-worker reasons `submit` prints, fix one, or wait for a weekly reset |
+| `muse-task workers` says `no heartbeat` | The hook is not installed or running, or SSH fails | On the worker, run `~/workspace/muse-pool/gate watch < /dev/null` and check `~/.local/state/muse-gate/<worker>.log` on your computer |
+| `no heartbeat for 12m` or `note=<worker> has had no heartbeat for ...` | The worker's hook stopped (quiet for more than 5 minutes), your computer slept, or Remote Login or Tailscale is off | Wake your computer, verify Remote Login and Tailscale, and check the `muse-pool` hook in Muse. Run `muse-task cancel <id>` if you want to move a waiting task to another worker |
+| `its agent did not start after 2 wakes` or `note=<worker>'s agent did not start after ...` | The hook is reaching your computer, but Muse's agent did not run `gate claim` after two or more wakes (wakes back off: 3 minutes, 6 minutes, 12 minutes) | Open the Muse account to see whether the agent hit a prompt, error, or limit. Run `muse-task cancel <id>` to take the task back |
+| `result.md` says `its 6 runs were over before it was finished` | The task needed more than 6 runs (each run is cut off by Muse after 10 minutes) | Fetch the task with `muse-task fetch <id> --to DIR` to inspect the files already saved in `out/`. Split the remaining work into a smaller task and submit it again |
+| `muse-task workers` shows `no report` | `subscription-status status` failed, printed text the parser could not read, or no report arrived in the last 10 minutes | Run `subscription-status status` on the worker to inspect its output. An unreadable or old report does not block the worker when no other worker has a good report |
+| `Permission denied (publickey)` in the worker | The key line is not in `~/.ssh/authorized_keys`, or `~/.ssh` permissions are too open | Add the line from `muse-task init` and run `chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys` |
+| `Connection timed out during banner exchange` | Your computer is asleep, off the tailnet, or Remote Login is off | Wake it and check Tailscale (incoming connections allowed) and Remote Login |
+| `Host key verification failed` | Your computer's SSH host key changed | Stop and confirm the new fingerprint yourself before pinning it again on the worker |
+| `refused: unknown verb` | The worker sent a command outside the six verbs | Expected behavior for a restricted key; use only the six gate verbs |
+| `refused: another agent was woken for this task after you` | An agent from an earlier wake tried to claim after a newer wake took over | Expected behavior; the late agent ends its run and the newer run proceeds |
+| `error: only 1000 of 5000 bytes came` | The connection broke in the middle of a file, or the agent gave a wrong size | Nothing: the gate kept nothing of it, and the agent sends the file again |
+| `refused: the path starts with out/` (or `in/`) | The agent named a file without its folder | Nothing: the agent sends it again as `out/<path>`, the name the task gives it |
+| `refused: a later call sends this file` | The agent sent the same file twice at once, or again after a connection that hung | Nothing: the later call goes on |
+| `refused: the worker's queue is not set up` | A queue folder is missing | Run `muse-task init <worker>` |
+| Extra text before `wake: ` or `silent: ` (the hook then says `no answer from the owner's computer`), or corrupt `get` bytes | A shell startup file (`~/.zshenv` for zsh, `~/.bashrc` for bash) prints text in non-interactive shells | Guard output behind an interactive shell check, or run the pool under a clean user account |
+
 ### Mail workers
 
 | You see | Likely cause | Do |
 |---|---|---|
-| `there is no settings file` | No worker has been added yet | Add one with `muse-task init`: see [docs/mail-workers.md](mail-workers.md#set-up-a-mail-worker) |
-| `give --smtp, --imap, --auth-server: the defaults are Gmail's` | The login is not a Gmail address, and the defaults would send its password to Google | Give your provider's servers and authserv-id: see [docs/mail-workers.md](mail-workers.md#set-up-a-mail-worker) |
-| Google says app passwords are not available | 2-Step Verification is off, or the account is a work or school account, signs in only with security keys, or has Advanced Protection | Turn on 2-Step Verification, or use a personal Gmail account |
-| `the task's email could not be sent` | The password command failed, the SMTP server refused the login, or a server on a port other than 465 offers no STARTTLS. Changing your Google password revokes its app passwords | Run the password command with its output thrown away, so that the password never shows: `<command> > /dev/null && echo works`. Check `smtp` and `login`. If the app password was revoked, make a new one and save it with `security add-generic-password -U ...` |
-| `note=the mailbox of <worker> could not be read` | The same, for the IMAP server | Check `imap`, `login`, `folder` and the app password. `wait` keeps trying |
-| `note=ignored 1 message that failed authentication` | `auth_server` is not the name your provider writes, the reply's DKIM and DMARC did not pass for the mailbox's domain, or someone sent a forged reply | Show the source of Muse's reply in your mail program, and compare its first `Authentication-Results:` header with `auth_server`. If the header has no name before its first `;`, this mailbox cannot be checked: use a mailbox at another provider. `"none"` turns the check off, and lets a forged reply through |
-| A mail task stays `waiting` or `claimed` | Muse has not replied yet (a reply can take 20 minutes or more), Muse is waiting for you to approve a reply that attaches files, your address is not verified, or the reply went to another folder, such as spam | Look for an approval in the Muse app, and check your verified addresses in Muse's Mail settings. Set `folder` to the folder that replies come to |
-| `result.md` starts with `muse-task: the reply had no status line` | Muse's reply did not start with `status: <word>` | The task counts as `failed`. Read the reply, and submit the task again if the work is not there |
-| `its email would be over 24 MB` | The inputs are too big for an email: they can be about 18 MB once zipped | Make the inputs smaller, or give the task to a queue worker: `--worker` and a gate worker's name |
-
-### Pool and queue workers
-
-| You see | Likely cause | Do |
-|---|---|---|
-| `no worker can take a task now` | Every worker is switched off, stopped, silent or over 95%, or every mail worker's email was too big or could not be sent | Read the reasons `submit` prints; fix one, or wait for a reset |
-| `muse-task workers` shows `no allowance report` | No result in the last 10 minutes had an allowance block; or, for a queue worker, the hook's parser found nothing in what `subscription-status status` printed | See [docs/how-it-works.md](how-it-works.md#the-allowance-block) and [docs/queue-workers.md](queue-workers.md#the-hooks-allowance-report) |
-| `muse-task workers` says `no heartbeat` | The hook is not running, or its SSH calls fail | On the worker, run `~/workspace/ssh-mac/mac-ssh.sh poll 0`. Look at `~/.local/state/muse-gate/<worker>.log` on your computer: a call that got through leaves a line |
-| `no heartbeat for 12m` | The hook stopped, your computer slept, or Remote Login or Tailscale is off | Wake the computer and check both; the heartbeat comes back with the next poll |
-| `Permission denied (publickey)` in the worker | Its line is not in `~/.ssh/authorized_keys`, or that file or `~/.ssh` is writable by others | Add the line `muse-task init` printed; `chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys` |
-| `Connection timed out during banner exchange` | Your computer is asleep or off the tailnet | Wake it, and check that Tailscale is connected and allows incoming connections |
-| `Host key verification failed` | Your computer's host key changed | Stop. Check the new fingerprint yourself before the worker pins it again |
-| `refused: unknown verb` | The worker sent something other than the seven verbs | Right behaviour. Tell the worker to use only the verbs |
-| `refused: the worker's queue is not set up` | A queue folder is missing | `muse-task init <worker>` |
-| A reply has other text before `state=`, or a file that `get` brings is damaged | `sshd` starts the gate through your account's login shell, and a startup file of that shell prints text (`~/.zshenv` for zsh; `~/.bashrc` for bash) | Make the file print nothing when the shell is not interactive, or give the pool a user account of its own |
-| A task stays in `claimed/` and the worker does not come back | The agent stopped before it finished | The hook wakes the agent once the task is 20 minutes quiet. If the worker is gone for good, move the task's folder from `claimed/` to `failed/` |
+| `give --smtp, --imap, --auth-server: the defaults are Gmail's` | The login is not a Gmail address | Pass your provider's servers and authserv-id: see [docs/mail-workers.md](mail-workers.md#set-up-a-mail-worker) |
+| Google says app passwords are not available | 2-Step Verification is off, or the account is a work or school account, uses security keys only, or has Advanced Protection | Turn on 2-Step Verification or use a personal Gmail account |
+| `the task's email could not be sent` | `password_command` failed, SMTP login failed, or non-465 port lacks STARTTLS | Test `<command> > /dev/null && echo works`, verify `smtp` and `login`, or create a new app password |
+| `note=the mailbox of <worker> could not be read` | Same causes for IMAP | Check `imap`, `login`, `folder`, and the app password; `wait` keeps retrying |
+| `note=ignored 1 message that failed authentication` | `auth_server` mismatch, failed DKIM/DMARC, or forged reply | Compare the topmost `Authentication-Results:` header's server name with `auth_server` |
+| A mail task stays `waiting` or `claimed` | Muse has not replied yet (often 20+ minutes), is waiting for your approval of its reply in the Muse app (a request lapses after about 30 minutes), needed more than 10 minutes and was stopped, sender is unverified, or reply landed in another folder | Check the Muse app for approvals. If a request lapsed, ask Muse in its chat to send the reply again. If the job was too long, split it. Verify sender in Muse Mail settings, and check `folder` |
+| `result.md` starts with `muse-task: the reply had no status line` | Muse's reply omitted `status: <word>` | Task counts as `failed`; inspect `result.md` and resubmit if needed |
+| `its email would be over 24 MB` | Zipped inputs exceed about 18 MB | Shrink inputs or send the task to a queue worker (`--worker <gate-worker>`) |
 
 ### Removing a worker
 
-- **For a mail worker:** let its tasks end, remove its entry from the settings, remove your address from the verified addresses in Muse Mail settings, revoke the app password, and delete its folder of task records.
-- **For a queue worker:** let its tasks end, remove its line from `~/.ssh/authorized_keys`, delete its device from your tailnet, remove its entry from the settings, and delete its queue folder.
+- **Queue worker:** let its tasks finish, remove its line from `~/.ssh/authorized_keys`, delete its device from your tailnet, remove its entry from `workers.json`, and delete its queue folder.
+- **Mail worker:** let its tasks finish, remove its entry from `workers.json`, remove your verified address in Muse Mail settings, revoke the app password, and delete its task-record folder.
 
 ## Limits
 
-- POSIX only: macOS or Linux, not Windows (WSL is untested). Python 3.9 standard library only, on your computer; a queue worker's hook needs `bash`, `python3` and `flock` on the worker, which Muse's cloud computers have.
-- A mail task's email is at most 24 MB, its inputs included, and base64 makes them a third bigger, so the inputs can be about 18 MB once zipped. The protocol asks Muse for at most 20 MB of files in a reply. `muse-task` skips a reply over 35 MB without reading it, and keeps at most 1000 files and 35 MB from one reply. One look reads at most 20 replies to a task, among the newest 2000 messages from the mailbox, and at most 16 KiB of each one's header fields before it is downloaded.
-- A mail worker is only as current as its replies: `muse-task` knows that Muse has started a task only when Muse replies `status: claimed`, and a cancel can only ask Muse to stop.
-- A queue worker takes up to three tasks a turn, one after another, and a turn is about a minute plus the time an agent takes to start. The pool is for jobs of minutes, not seconds.
-- There are no priorities, retries or schedules. A task that fails is yours to submit again.
-- It cannot see how much of a worker's allowance a task will use. It passes over a worker at 95% of its weekly allowance and trusts the worker's own report.
-- A queue task's files are limited as listed under [docs/queue-workers.md](queue-workers.md#the-gates-seven-verbs). A `shell` worker's output paths are held to the same 8 levels and 255 bytes at `fetch`.
+- POSIX only (macOS or Linux); Windows is not supported natively (WSL is untested). Python 3.9+ standard library only on your computer; the worker needs `bash`, `python3`, `ssh`, and `timeout` (present on Muse cloud computers).
+- Queue tasks: up to 1 GiB per input batch, 1 GiB per output file, 2 GiB total outputs per task, 1000 files in `in/` and 1000 in `out/`, 1 MiB for `task.md` and `result.md`, 8 path levels, and 255 bytes per relative path.
+- Queue runs: one task per worker at a time; Muse cuts runs off at 10 minutes; up to 6 runs per task; unanswered wakes back off starting at 3 minutes. The pool is for jobs of minutes, not seconds.
+- Mail tasks: one run of about 10 minutes, with no second one: Muse stops a longer job without a reply or an error; whole email at most 24 MB (inputs about 18 MB zipped); protocol asks Muse for at most 20 MB of reply files; `muse-task` skips replies over 35 MB and keeps at most 1000 files and 35 MB per reply; scans at most 20 replies among the newest 2000 messages and 16 KiB of headers per message.
+- No priorities, automatic retries after failure, or task schedules. A failed task is yours to submit again.
+- `muse-pool` cannot predict how much allowance a task will consume; it passes over a worker at 95% weekly usage based on the worker's report.

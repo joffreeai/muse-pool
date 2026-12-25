@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""gate VERB [ARGUMENT...]: one request to the task queue on your owner's computer, over the SSH connection of mac-ssh.sh."""
+import os
+import shlex
+import sys
+
+MAC_SSH = os.path.expanduser("~/workspace/ssh-mac/mac-ssh.sh")
+# Empty for a key that can start only muse-gate. For a key that opens a shell: the path of muse-gate on your owner's
+# computer, and your name in the pool, as in ["muse-pool/bin/muse-gate", "muse-1"].
+BEFORE = []
+
+os.execv(MAC_SSH, [MAC_SSH, shlex.join(BEFORE + sys.argv[1:])])

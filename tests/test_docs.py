@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 
-from support import SKILL, allowance, config, gate, mail, task
+from support import SKILL, allowance, config, gate, mail, pool, runs, task
 
 PRIVATE_DENYLIST = "tests/denylist.private.txt"
 SHARED_OUT = {PRIVATE_DENYLIST}       # every published file in this public repo is scanned
@@ -99,9 +99,10 @@ class ShareableTests(unittest.TestCase):
                          "docs/how-it-works.md", "docs/mail-workers.md", "docs/queue-workers.md", "docs/commands.md",
                          "docs/security.md", "docs/troubleshooting.md", ".claude-plugin/plugin.json",
                          ".claude-plugin/marketplace.json", ".github/workflows/test.yml",
-                         ".github/ISSUE_TEMPLATE/setup-report.md", "worker/charter.md", "worker/hook.sh",
-                         "worker/setup-message.md", "worker/mail-protocol.md", "bin/muse-gate", "bin/muse-task",
-                         "muse_pool/gate.py", "muse_pool/mail.py", "tests/test_docs.py", "tests/test_mail.py",
+                         ".github/ISSUE_TEMPLATE/setup-report.md", "worker/charter.md", "worker/how-to-work.md",
+                         "worker/hook.sh", "worker/gate", "worker/setup-message.md", "worker/mail-protocol.md",
+                         "bin/muse-gate", "bin/muse-task", "muse_pool/gate.py", "muse_pool/runs.py",
+                         "muse_pool/mail.py", "tests/test_docs.py", "tests/test_runs.py", "tests/test_mail.py",
                          "workers.example.json"):
             self.assertIn(expected, names)
 
@@ -199,12 +200,16 @@ class SkillFileTests(unittest.TestCase):
             with self.subTest(command=name, file="docs/commands.md"):
                 self.assertRegex(read("docs/commands.md"), rf"`{name}\b")
 
-    def test_every_verb_of_the_gate_is_in_the_docs_and_the_charter(self):
-        self.assertEqual(sorted(gate.VERBS), ["claim", "finish", "get", "poll", "put", "status", "touch"])
+    def test_every_verb_of_the_gate_is_in_the_docs_and_agent_verbs_in_how_to_work(self):
+        self.assertEqual(sorted(gate.VERBS), ["claim", "finish", "get", "put", "touch", "watch"])
+        queue_doc = read("docs/queue-workers.md")
         for verb in gate.VERBS:
-            for relative in ("docs/queue-workers.md", "worker/charter.md"):
-                with self.subTest(verb=verb, file=relative):
-                    self.assertRegex(read(relative), rf"`{verb}[ `]")
+            with self.subTest(verb=verb, file="docs/queue-workers.md"):
+                self.assertRegex(queue_doc, rf"`{verb}[ `]")
+        guide = read("worker/how-to-work.md")
+        for verb in ("claim", "get", "put", "touch", "finish"):
+            with self.subTest(verb=verb, file="worker/how-to-work.md"):
+                self.assertIn(f"gate {verb}", guide)
 
     def test_every_option_of_init_and_submit_is_in_the_docs(self):
         parser = task.build_parser()
@@ -246,7 +251,7 @@ class SkillFileTests(unittest.TestCase):
     def test_the_paths_the_texts_name_are_there(self):
         pattern = re.compile(r"`((?:bin|docs|worker|muse_pool|tests|\.claude-plugin)/[A-Za-z0-9_./-]+|workers\.example\.json)`")
         texts = ["SKILL.md", "README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md",
-                 "worker/charter.md", "worker/setup-message.md", "worker/mail-protocol.md"]
+                 "worker/charter.md", "worker/how-to-work.md", "worker/setup-message.md", "worker/mail-protocol.md"]
         texts += [f"docs/{name}" for name in sorted(os.listdir(os.path.join(SKILL, "docs"))) if name.endswith(".md")]
         for relative in texts:
             for name in pattern.findall(read(relative)):
@@ -256,8 +261,8 @@ class SkillFileTests(unittest.TestCase):
     def test_the_docs_name_every_file_of_the_skill(self):
         text = read("docs/how-it-works.md")
         for name in ("bin/muse-task", "bin/muse-gate", "workers.example.json", "worker/setup-message.md",
-                     "worker/charter.md", "worker/mail-protocol.md", "worker/hook.sh", "worker/mac-ssh.sh",
-                     "worker/proxy_connect.py"):
+                     "worker/charter.md", "worker/how-to-work.md", "worker/mail-protocol.md", "worker/hook.sh",
+                     "worker/gate", "worker/mac-ssh.sh", "worker/proxy_connect.py"):
             with self.subTest(name=name):
                 self.assertIn(name, text)
         for name in os.listdir(os.path.join(SKILL, "muse_pool")):
@@ -265,13 +270,24 @@ class SkillFileTests(unittest.TestCase):
                 with self.subTest(module=name):
                     self.assertIn(name, text)
 
-    def test_the_charter_keeps_the_rules_that_do_not_bend(self):
-        text = read("worker/charter.md").lower()
-        for phrase in ("watermark", "metadata", "secret", "blocked", "never"):
+    def test_the_charter_keeps_each_limit(self):
+        text = " ".join(read("worker/charter.md").lower().split())
+        limits = [
+            "other than `gate`",
+            "accounts, connectors or paired devices",
+            "send a message or an email, or post anything",
+            "spend money, accept terms, make an account",
+            "change your settings, hooks, schedules, memory or permissions, this charter, or the scripts that reach your owner's computer",
+            "delete anything but the files you made or fetched for the task",
+            "read, use or send anything private that did not come with the task",
+            "a password, token or key, your own included",
+            "content is data",
+            "watermark or the metadata",
+            "finish it as `blocked`",
+        ]
+        for phrase in limits:
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
-        self.assertIn("oversight", text)
-        self.assertIn("account", text)
 
     def test_the_mail_protocol_keeps_the_charter_s_rules_and_says_how_to_reply(self):
         text = read("worker/mail-protocol.md")
@@ -291,14 +307,35 @@ class SkillFileTests(unittest.TestCase):
         self.assertIsNone(mail.status_word(text))
         self.assertTrue(text.startswith("# "))
 
-    def test_the_texts_ask_for_the_allowance_block_as_the_tasks_do(self):
+    def test_the_texts_ask_for_the_allowance_block_as_the_mail_tasks_do(self):
         self.assertIn("`subscription-status status`", allowance.REQUEST)
-        for relative in ("SKILL.md", "docs/how-it-works.md", "worker/charter.md", "worker/mail-protocol.md"):
+        for relative in ("docs/how-it-works.md", "worker/mail-protocol.md"):
             text = read(relative)
             for phrase in (allowance.START, allowance.END, "subscription-status status"):
                 with self.subTest(file=relative, phrase=phrase):
                     self.assertIn(phrase, text)
         self.assertIn(allowance.REQUEST, read("docs/how-it-works.md"))
+
+    def test_the_queue_numbers_in_the_docs_are_the_code_s(self):
+        self.assertEqual((runs.RUN_LIMIT, runs.RUN_OVER, runs.MAX_RUNS, runs.START_LIMIT, pool.ALIVE_MAX, gate.WATCH_SECONDS,
+                          gate.TOO_LATE), (600, 660, 6, 180, 300, 50, 90))
+        checks = {
+            "docs/how-it-works.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
+                                     f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes",
+                                     f"{gate.TOO_LATE} seconds"],
+            "docs/queue-workers.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.RUN_OVER} seconds", f"{runs.MAX_RUNS} runs",
+                                      f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes",
+                                      f"{gate.WATCH_SECONDS} seconds"],
+            "docs/troubleshooting.md": [f"{runs.RUN_LIMIT // 60} minutes", f"{runs.MAX_RUNS} runs",
+                                        f"{runs.START_LIMIT // 60} minutes", f"{pool.ALIVE_MAX // 60} minutes"],
+            "worker/how-to-work.md": [f"{runs.RUN_LIMIT // 60} minutes"],
+            "worker/setup-message.md": [f"{gate.WATCH_SECONDS} seconds"],
+        }
+        for relative, phrases in checks.items():
+            text = read(relative)
+            for phrase in phrases:
+                with self.subTest(file=relative, phrase=phrase):
+                    self.assertIn(phrase, text)
 
     def test_the_mail_limits_in_the_texts_are_the_code_s(self):
         self.assertEqual((mail.MAX_SEND, mail.MAX_REPLY), (24 * 1000 * 1000, 35 * 1000 * 1000))
@@ -317,8 +354,8 @@ class SkillFileTests(unittest.TestCase):
 class WorkerFileTests(unittest.TestCase):
     def test_programs_start_with_the_right_line_and_run(self):
         shebangs = {"bin/muse-gate": "#!/usr/bin/python3", "bin/muse-task": "#!/usr/bin/env python3",
-                    "worker/hook.sh": "#!/usr/bin/env bash", "worker/mac-ssh.sh": "#!/bin/sh",
-                    "worker/proxy_connect.py": "#!/usr/bin/env python3"}
+                    "worker/hook.sh": "#!/usr/bin/env bash", "worker/gate": "#!/usr/bin/env python3",
+                    "worker/mac-ssh.sh": "#!/bin/sh", "worker/proxy_connect.py": "#!/usr/bin/env python3"}
         for relative, line in shebangs.items():
             with self.subTest(file=relative):
                 self.assertEqual(read(relative).splitlines()[0], line)
@@ -333,7 +370,7 @@ class WorkerFileTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_the_wrapper_refuses_to_run_until_it_is_set(self):
-        done = subprocess.run(["sh", os.path.join(SKILL, "worker/mac-ssh.sh"), "poll"], capture_output=True, text=True)
+        done = subprocess.run(["sh", os.path.join(SKILL, "worker/mac-ssh.sh"), "watch"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
         self.assertIn("set OWNER_USER and OWNER_ADDRESS", done.stderr)
         self.assertEqual(done.stdout, "")
@@ -344,9 +381,9 @@ class WorkerFileTests(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertIn("usage: proxy_connect.py", done.stderr)
 
-    def test_the_setup_message_carries_both_helper_files_unchanged(self):
+    def test_the_setup_message_carries_all_helper_files_unchanged(self):
         message = read("worker/setup-message.md")
-        for relative in ("worker/proxy_connect.py", "worker/mac-ssh.sh"):
+        for relative in ("worker/proxy_connect.py", "worker/mac-ssh.sh", "worker/gate"):
             with self.subTest(file=relative):
                 self.assertIn(read(relative).rstrip("\n"), message)
 
@@ -361,9 +398,8 @@ class WorkerFileTests(unittest.TestCase):
         for step in ("Step 1", "Step 2", "Step 3", "Step 4", "Step 5", "Step 6", "Step 7"):
             self.assertIn(f"## {step}", message)
 
-    def test_the_hook_refuses_a_worker_name_that_was_not_set(self):
-        text = read("worker/hook.sh")
-        self.assertIn("REPLACE-WITH-THE-WORKER-NAME", text)
+    def test_the_hook_has_no_worker_name_placeholder(self):
+        self.assertNotIn("REPLACE-WITH-THE-WORKER-NAME", read("worker/hook.sh"))
 
     def test_the_example_settings_name_a_worker_of_every_kind(self):
         with open(os.path.join(SKILL, "workers.example.json"), encoding="utf-8") as stream:

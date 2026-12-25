@@ -1,4 +1,4 @@
-"""The allowance block at the end of a result: parsing it, keeping the reading, and how `inspect` uses the reading.
+"""The allowance parser (`parse` and `parse_text`), the state file, and how `inspect` uses a reading.
 
     python3 -m unittest discover -s tests -v
 """
@@ -7,15 +7,18 @@ import os
 import stat
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest import mock
 
-from support import FakeNetwork, PoolTestCase, allowance, config, mail, mail_entry, pool, reply_message
+from support import FakeNetwork, PoolTestCase, allowance, config, mail_entry, pool, reply_message
 
-# Made-up sample in the form `subscription-status status` prints.
+# Made-up samples in the form `subscription-status status` prints, dated January 2026.
 SAMPLE = ("The user does not have a subscription.\n"
           "Usage: 25% of free weekly limit.\n"
           "Weekly limit resets Jan 18 at 10:00 AM +00\n"
           "Additional tokens: 0% used (10B tokens left)\n")
+SAMPLE_NAMED_ZONE = ("The user does not have a subscription.\n"
+                     "Usage: 14% of free weekly limit.\n"
+                     "Weekly limit resets Jan 18 at 1:30 PM CST\n"
+                     "Zusätzliche Tokens: 0 % verbraucht (noch 10 Mrd. übrig)\n")
 CHECKED = datetime(2026, 1, 15, 6, 0, 0, tzinfo=timezone.utc)
 READING = {"weekly_used_percent": 25, "weekly_resets_at": "2026-01-18T10:00:00Z", "extra_used_percent": 0,
            "checked_at": "2026-01-15T06:00:00Z"}
@@ -38,6 +41,19 @@ class ParseTests(unittest.TestCase):
 
     def test_the_sample(self):
         self.assertEqual(self.parse(block()), READING)
+
+    def test_parse_text_reads_raw_output_without_markers(self):
+        self.assertEqual(allowance.parse_text(SAMPLE, CHECKED), READING)
+        self.assertEqual(allowance.parse_text("\n  " + SAMPLE.replace("\n", "  \r\n") + "\n", CHECKED), READING)
+        self.assertEqual(allowance.parse_text(SAMPLE_NAMED_ZONE, CHECKED), {
+            "weekly_used_percent": 14,
+            "weekly_resets_at": None,
+            "extra_used_percent": None,
+            "checked_at": "2026-01-15T06:00:00Z",
+        })
+        for bad in ("", "   \n", "just a note\n", SAMPLE + "extra\n" * allowance.MAX_LINES):
+            with self.subTest(bad=bad[:30]):
+                self.assertIsNone(allowance.parse_text(bad, CHECKED))
 
     def test_what_may_be_around_the_lines(self):
         cases = {
@@ -81,10 +97,38 @@ class ParseTests(unittest.TestCase):
     def test_offsets(self):
         for zone, expected in (("+02", "2026-01-18T08:00:00Z"), ("-05", "2026-01-18T15:00:00Z"),
                                ("+0530", "2026-01-18T04:30:00Z"), ("+05:30", "2026-01-18T04:30:00Z"),
-                               ("-0930", "2026-01-18T19:30:00Z"), ("UTC", "2026-01-18T10:00:00Z")):
+                               ("-0930", "2026-01-18T19:30:00Z"), ("UTC", "2026-01-18T10:00:00Z"),
+                               ("GMT", "2026-01-18T10:00:00Z")):
             with self.subTest(zone=zone):
                 reading = self.parse(block(f"Usage: 5% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM {zone}\n"))
                 self.assertEqual(reading["weekly_resets_at"], expected)
+
+    def test_a_reset_in_a_named_time_zone_keeps_the_reading_without_the_reset(self):
+        self.assertEqual(self.parse(block(SAMPLE_NAMED_ZONE)), {
+            "weekly_used_percent": 14,
+            "weekly_resets_at": None,
+            "extra_used_percent": None,
+            "checked_at": "2026-01-15T06:00:00Z",
+        })
+        for zone in ("CST", "cst", "CST.", "PST", "JST", "ICT", "AEDT"):
+            with self.subTest(zone=zone):
+                reading = self.parse(block(f"Usage: 5% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM {zone}\n"
+                                           "Additional tokens: 2% used (10B tokens left)\n"))
+                self.assertEqual((reading["weekly_used_percent"], reading["weekly_resets_at"], reading["extra_used_percent"]),
+                                 (5, None, 2))
+        for zone in ("UTC", "GMT"):
+            with self.subTest(zone=zone):
+                reading = self.parse(block(f"Usage: 5% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM {zone}\n"))
+                self.assertEqual(reading["weekly_resets_at"], "2026-01-18T10:00:00Z", "UTC and GMT still give an offset")
+
+    def test_a_named_zone_is_held_to_the_week_at_every_offset(self):
+        # Checked Jan 15 06:00 UTC: latest reset is Jan 23 06:00 UTC, which reads Jan 23 20:00 at +14.
+        usage = "Usage: 5% of free weekly limit.\n"
+        self.assertIsNotNone(self.parse(block(usage + "Weekly limit resets Jan 23 at 8:00 PM CST\n")))
+        self.assertIsNone(self.parse(block(usage + "Weekly limit resets Jan 23 at 8:01 PM CST\n")))
+        # Earliest: Jan 14 06:00 UTC (a day before), which reads Jan 13 18:00 at -12.
+        self.assertIsNotNone(self.parse(block(usage + "Weekly limit resets Jan 13 at 6:00 PM CST\n")))
+        self.assertIsNone(self.parse(block(usage + "Weekly limit resets Jan 13 at 5:59 PM CST\n")))
 
     def test_numbers(self):
         reading = self.parse(block("Usage: 99.5% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM +00\n"
@@ -92,7 +136,6 @@ class ParseTests(unittest.TestCase):
         self.assertEqual((reading["weekly_used_percent"], reading["extra_used_percent"]), (99.5, 12.25))
 
     def test_a_line_in_another_language_is_skipped(self):
-        # Made-up sample in the same form, with the fourth line in another language.
         text = (
             "--- allowance ---\n"
             "The user does not have a subscription.\n"
@@ -101,8 +144,7 @@ class ParseTests(unittest.TestCase):
             "Zusätzliche Tokens: 0 % verbraucht (noch 10 Mrd. übrig)\n"
             "--- end ---\n"
         )
-        checked = datetime(2026, 1, 15, 6, 0, 0, tzinfo=timezone.utc)
-        self.assertEqual(self.parse(text, checked), {
+        self.assertEqual(self.parse(text, CHECKED), {
             "weekly_used_percent": 32,
             "weekly_resets_at": "2026-01-22T10:00:00Z",
             "extra_used_percent": None,
@@ -138,6 +180,10 @@ class ParseTests(unittest.TestCase):
             "a percentage over 1000": block("Usage: 1001% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM +00\n"),
             "a negative percentage": block("Usage: -5% of free weekly limit.\nWeekly limit resets Jan 18 at 10:00 AM +00\n"),
             "the form once guessed": block("17% of the free limit used, reset on 18 Jan\n"),
+            "a named zone, a reset weeks away": block(usage + "Weekly limit resets Mar 18 at 10:00 AM CST\n"),
+            "a named zone, 13 PM": block(usage + "Weekly limit resets Jan 18 at 13:28 PM CST\n"),
+            "a named zone, the 31st of November": block(usage + "Weekly limit resets Nov 31 at 10:00 AM CST\n"),
+            "a zone name of six letters": block(usage + "Weekly limit resets Jan 18 at 10:00 AM ABCDEF\n"),
             "an extra percentage over 1000": block(SAMPLE.replace("0% used", "1001% used")),
         }
         for what, text in cases.items():
@@ -192,143 +238,104 @@ class StateTests(PoolTestCase):
 
 
 class InspectTests(PoolTestCase):
+    """A mail worker's allowance comes from its replies' readings; a gate worker's comes from status.json only."""
+
     def setUp(self):
         super().setUp()
-        self.pool_of("muse-1", "muse-2")
-        for name in ("muse-1", "muse-2"):
-            self.alive(name, at=CHECKED)
+        self.settings(mail_entry("mail-1"), mail_entry("mail-2"), "muse-gate")
+        for name in ("mail-1", "mail-2"):
+            self.worker(name).root.mkdir(parents=True)
+        self.make_queue("muse-gate")
+        self.alive("muse-gate", at=CHECKED)
 
-    def view(self, name="muse-1", now=CHECKED):
+    def view(self, name="mail-1", now=CHECKED):
         views = pool.decide([pool.inspect(worker, now) for worker in config.load_settings()])
         return next(view for view in views if view["name"] == name)
 
     def keep(self, name, weekly, checked, resets):
-        allowance.record(name, {"weekly_used_percent": weekly, "weekly_resets_at": config.iso(resets),
+        allowance.record(name, {"weekly_used_percent": weekly,
+                                "weekly_resets_at": None if resets is None else config.iso(resets),
                                 "extra_used_percent": None, "checked_at": config.iso(checked)})
 
-    def test_with_no_reading_and_no_report_it_is_as_it_was(self):
-        view = self.view()
+    def test_with_no_reading_and_no_report_it_is_none(self):
+        view = self.view("mail-1")
         self.assertEqual((view["allowance"], view["allowance_note"], view["allowance_from"]), ("none", "no allowance report", None))
 
     def test_a_reading_at_or_over_the_limit_holds_until_its_reset(self):
-        self.keep("muse-1", 95, CHECKED - timedelta(days=2), CHECKED + timedelta(days=1))
-        view = self.view()
+        self.keep("mail-1", 95, CHECKED - timedelta(days=2), CHECKED + timedelta(days=1))
+        view = self.view("mail-1")
         self.assertEqual((view["allowance"], view["eligible"], view["allowance_from"]), ("bad", False, "result"))
         self.assertEqual(view["reason"], "95% of the weekly allowance is used (a result said so), until 2026-01-16T06:00:00Z")
-        self.assertEqual(self.view("muse-2")["eligible"], True)
-        view = self.view(now=CHECKED + timedelta(days=1, seconds=1))
+        self.assertEqual(self.view("mail-2")["eligible"], True)
+        view = self.view("mail-1", now=CHECKED + timedelta(days=1, seconds=1))
         self.assertEqual((view["allowance"], view["allowance_note"]), ("none", "no allowance report"))
 
     def test_the_workers_table_says_until_when(self):
         now = config.now_utc().replace(microsecond=0)
-        self.alive("muse-1")
-        self.alive("muse-2")
-        self.keep("muse-1", 98, now - timedelta(hours=3), now + timedelta(days=2))
+        self.alive("muse-gate")
+        self.keep("mail-1", 98, now - timedelta(hours=3), now + timedelta(days=2))
         lines = self.cli("workers").lines
         until = config.iso(now + timedelta(days=2))
-        self.assertRegex(lines[1], rf"^muse-1\s+gate\s+\d+s ago\s+98% of the weekly allowance is used \(a result said so\), "
+        self.assertRegex(lines[1], rf"^mail-1\s+mail\s+not used\s+98% of the weekly allowance is used \(a result said so\), "
                                    rf"until {until}\s+0\s+0\s+no: 98% of the weekly allowance is used \(a result said so\), until {until}$")
 
     def test_a_reading_under_the_limit_counts_only_while_it_is_fresh(self):
-        self.keep("muse-1", 20, CHECKED - timedelta(minutes=5), CHECKED + timedelta(days=3))
-        view = self.view()
+        self.keep("mail-1", 20, CHECKED - timedelta(minutes=5), CHECKED + timedelta(days=3))
+        view = self.view("mail-1")
         self.assertEqual((view["allowance"], view["allowance_note"], view["eligible"], view["resets_at"]),
                          ("good", "20% of the weekly allowance used (a result said so)", True, "2026-01-18T06:00:00Z"))
-        self.assertFalse(self.view("muse-2")["eligible"], "a worker with a good reading counts as one that reports")
-        view = self.view(now=CHECKED + timedelta(minutes=6))
+        self.assertFalse(self.view("mail-2")["eligible"], "a worker with a good reading counts as one that reports")
+        view = self.view("mail-1", now=CHECKED + timedelta(minutes=6))
         self.assertEqual((view["allowance"], view["allowance_note"]), ("none", "no allowance report"))
 
+    def test_a_reading_with_no_reset_counts_only_while_it_is_fresh_even_over_the_limit(self):
+        self.keep("mail-1", 97, CHECKED - timedelta(minutes=5), None)
+        self.assertEqual(allowance.load()["mail-1"]["weekly_resets_at"], None, "the state file keeps it")
+        view = self.view("mail-1")
+        self.assertEqual((view["allowance"], view["eligible"], view["allowance_from"], view["resets_at"]),
+                         ("bad", False, "result", None))
+        self.assertEqual(view["reason"], "97% of the weekly allowance is used (a result said so)")
+        view = self.view("mail-1", now=CHECKED + timedelta(minutes=6))
+        self.assertEqual((view["allowance"], view["allowance_note"]), ("none", "no allowance report"))
+        self.keep("mail-1", 20, CHECKED - timedelta(minutes=1), None)
+        view = self.view("mail-1")
+        self.assertEqual((view["allowance"], view["allowance_note"], view["eligible"]),
+                         ("good", "20% of the weekly allowance used (a result said so)", True))
+
     def test_a_reading_from_the_future_is_not_believed(self):
-        self.keep("muse-1", 99, CHECKED + timedelta(hours=1), CHECKED + timedelta(days=2))
-        self.assertEqual(self.view()["allowance"], "none")
+        self.keep("mail-1", 99, CHECKED + timedelta(hours=1), CHECKED + timedelta(days=2))
+        self.assertEqual(self.view("mail-1")["allowance"], "none")
 
-    def test_a_fresh_status_json_still_wins(self):
-        self.report("muse-1", at=CHECKED)                                    # 30%, fresh
-        self.keep("muse-1", 99, CHECKED - timedelta(minutes=1), CHECKED + timedelta(days=2))
-        view = self.view()
+    def test_a_gate_worker_uses_status_json_only(self):
+        self.keep("muse-gate", 99, CHECKED - timedelta(minutes=1), CHECKED + timedelta(days=2))
+        # No status.json yet: gate worker ignores allowance.json readings.
+        view = self.view("muse-gate")
+        self.assertEqual((view["allowance"], view["allowance_from"]), ("none", None))
+        self.report("muse-gate", at=CHECKED, weekly_used_percent=30)
+        view = self.view("muse-gate")
         self.assertEqual((view["allowance"], view["allowance_from"], view["eligible"]), ("good", "status.json", True))
-        self.report("muse-1", at=CHECKED, weekly_used_percent=97)
-        self.keep("muse-2", 10, CHECKED - timedelta(minutes=1), CHECKED + timedelta(days=2))
-        self.assertEqual((self.view()["allowance"], self.view()["allowance_from"]), ("bad", "status.json"))
-
-    def test_a_stale_status_json_gives_way_to_a_reading(self):
-        self.report("muse-1", at=CHECKED, age=pool.STATUS_MAX + 60)
-        self.keep("muse-1", 99, CHECKED - timedelta(hours=5), CHECKED + timedelta(days=2))
-        view = self.view()
-        self.assertEqual((view["allowance"], view["allowance_from"]), ("bad", "result"))
-        self.keep("muse-2", 10, CHECKED - timedelta(minutes=1), CHECKED + timedelta(days=2))
-        self.report("muse-2", at=CHECKED, age=pool.STATUS_MAX + 60)
-        self.assertEqual((self.view("muse-2")["allowance"], self.view("muse-2")["allowance_from"]), ("good", "result"))
-        allowance.record("muse-1", {"weekly_used_percent": 10, "weekly_resets_at": "2026-01-18T00:00:00Z",
-                                    "extra_used_percent": None, "checked_at": config.iso(CHECKED - timedelta(hours=1))})
-        view = self.view()
-        self.assertEqual((view["allowance"], view["allowance_note"]), ("bad", "the allowance report is 11m old"),
-                         "a stale report and a stale reading: the report's word, as before")
+        self.report("muse-gate", at=CHECKED, weekly_used_percent=97)
+        self.assertEqual((self.view("muse-gate")["allowance"], self.view("muse-gate")["allowance_from"]), ("bad", "status.json"))
 
 
 class ResultTests(PoolTestCase):
-    def test_a_gate_result_with_the_block_is_read_and_kept_outside_the_queue(self):
-        self.pool_of("muse-2")
-        root = self.worker("muse-2").root
-        self.put_task("muse-2", "task-one", where="claimed")
-        self.assertEqual(self.gate("finish task-one done", block().encode()).code, 0)
-        result = root / "done" / "task-one" / "result.md"
-        stamp = CHECKED.timestamp()
-        os.utime(result, (stamp, stamp))
-        info = pool.task_info(config.load_settings(), "task-one", now=CHECKED + timedelta(hours=1))
-        self.assertEqual(info["allowance"], READING)
-        self.assertEqual(allowance.reading_for("muse-2"), dict(READING, task="task-one"))
-        self.assertFalse([name for name in self.tree(root) if "allowance" in name], "nothing is written in the queue")
-        run = self.cli("status", "task-one")
-        self.assertIn("allowance=25% of the weekly allowance used, resets 2026-01-18T10:00:00Z", run.lines)
-
-    def test_the_time_of_a_reading_is_never_later_than_now(self):
-        self.pool_of("muse-2")
-        self.put_task("muse-2", "task-one", where="claimed")
-        self.gate("finish task-one done", block().encode())
-        ahead = (CHECKED + timedelta(days=1)).timestamp()
-        os.utime(self.worker("muse-2").root / "done" / "task-one" / "result.md", (ahead, ahead))
-        info = pool.task_info(config.load_settings(), "task-one", now=CHECKED)
-        self.assertEqual(info["allowance"]["checked_at"], "2026-01-15T06:00:00Z")
-
-    def test_a_block_that_does_not_parse_is_noted_and_kept_nowhere(self):
-        self.pool_of("muse-2")
-        self.put_task("muse-2", "task-one", where="claimed")
-        self.gate("finish task-one done", block("Usage: lots\n").encode())
-        info = pool.task_info(config.load_settings(), "task-one")
-        self.assertEqual(info["notes"], ["the result's allowance block could not be read, so it was not kept"])
-        self.assertNotIn("allowance", info)
-        self.assertEqual(allowance.load(), {})
-        self.assertIn("note=the result's allowance block could not be read, so it was not kept", self.cli("status", "task-one").lines)
-
-    def test_a_result_with_no_block_says_nothing_about_it(self):
-        self.pool_of("muse-2")
-        self.put_task("muse-2", "task-one", where="claimed")
-        self.gate("finish task-one done", b"Done.\n")
-        info = pool.task_info(config.load_settings(), "task-one")
-        self.assertEqual(("notes" in info, "allowance" in info), (False, False))
-
-    def test_a_shell_result_with_the_block_is_kept(self):
-        self.settings({"name": "legacy", "kind": "shell", "root": "~/legacy-queue", "files": "~/legacy-files"})
-        worker = self.make_queue("legacy")
-        (worker.root / "done" / "task-one.md").write_text("---\nid: task-one\n---\nx\n")
-        result = worker.root / "done" / "task-one.result.md"
-        result.write_text("---\nid: task-one\nstatus: done\n---\n" + block())
-        os.utime(result, (CHECKED.timestamp(), CHECKED.timestamp()))
-        info = pool.task_info(config.load_settings(), "task-one", now=CHECKED + timedelta(hours=1))
-        self.assertEqual((info["state"], info["allowance"]), ("done", READING))
-
-    def test_a_mail_reply_with_the_block_is_kept_as_of_when_it_came(self):
+    def submit_and_reply(self, body_text, came=None):
         self.password_script()
         self.settings(mail_entry())
         self.worker("muse-mail").root.mkdir(parents=True)
         net = FakeNetwork()
         now = config.now_utc().replace(microsecond=0)
+        came = came or (now - timedelta(minutes=2))
         task_id = pool.submit(config.load_settings(), "Make it.\n", worker_name="muse-mail", network=net)["id"]
         message = net.sent[0]["message"]
+        net.deliver(reply_message(message, text=body_text), received=came)
+        return task_id, net, came
+
+    def test_a_mail_reply_with_the_block_is_kept_as_of_when_it_came(self):
+        now = config.now_utc().replace(microsecond=0)
         came = now - timedelta(minutes=2)
         lines = f"Usage: 27% of free weekly limit.\n{reset_line(came + timedelta(days=3))}\n"
-        net.deliver(reply_message(message, text="status: done\n\nMade it.\n\n" + block(lines, before="")), received=came)
+        task_id, net, _ = self.submit_and_reply("status: done\n\nMade it.\n\n" + block(lines, before=""), came=came)
         info = pool.task_info(config.load_settings(), task_id, network=net)
         self.assertEqual(info["state"], "done")
         self.assertEqual(info["allowance"]["checked_at"], config.iso(came))
@@ -338,6 +345,41 @@ class ResultTests(PoolTestCase):
         lines = self.cli("workers").lines
         self.assertRegex(lines[1], r"^muse-mail\s+mail\s+not used\s+27% of the weekly allowance used \(a result said so\), "
                                    r"resets \S+\s+0\s+0\s+yes$")
+
+    def test_a_mail_reply_whose_reset_zone_is_a_name_is_kept_without_the_reset(self):
+        now = config.now_utc().replace(microsecond=0)
+        came = now - timedelta(minutes=1)
+        reset = came + timedelta(days=3)
+        months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+        half = "PM" if reset.hour >= 12 else "AM"
+        when = f"{months[reset.month - 1]} {reset.day} at {reset.hour % 12 or 12}:{reset:%M} {half} CST"
+        lines = f"Usage: 14% of free weekly limit.\nWeekly limit resets {when}\n"
+        task_id, net, _ = self.submit_and_reply("status: done\n\nMade it.\n\n" + block(lines, before=""), came=came)
+        info = pool.task_info(config.load_settings(), task_id, network=net)
+        self.assertEqual((info["allowance"]["weekly_used_percent"], info["allowance"]["weekly_resets_at"]), (14, None))
+        self.assertNotIn("notes", info)
+        run = self.cli("status", task_id)
+        self.assertIn("allowance=14% of the weekly allowance used, resets at a time not known in UTC", run.lines)
+
+    def test_a_mail_block_that_does_not_parse_is_noted_and_kept_nowhere(self):
+        task_id, net, _ = self.submit_and_reply("status: done\n\nMade it.\n\n" + block("Usage: lots\n", before=""))
+        info = pool.task_info(config.load_settings(), task_id, network=net)
+        self.assertEqual(info["notes"], ["the result's allowance block could not be read, so it was not kept"])
+        self.assertNotIn("allowance", info)
+        self.assertEqual(allowance.load(), {})
+
+    def test_a_mail_reply_with_no_block_says_nothing_about_it(self):
+        task_id, net, _ = self.submit_and_reply("status: done\n\nDone.\n")
+        info = pool.task_info(config.load_settings(), task_id, network=net)
+        self.assertEqual(("notes" in info, "allowance" in info), (False, False))
+
+    def test_a_gate_result_with_an_allowance_block_is_not_parsed(self):
+        self.pool_of("muse-2")
+        self.put_task("muse-2", "task-one", where="claimed")
+        self.assertEqual(self.gate_finish("task-one done", block().encode()).code, 0)
+        info = pool.task_info(config.load_settings(), "task-one")
+        self.assertNotIn("allowance", info)
+        self.assertEqual(allowance.load(), {})
 
 
 if __name__ == "__main__":

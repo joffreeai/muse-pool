@@ -1,6 +1,6 @@
 {
   "name": "muse-pool",
-  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email.",
+  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, over an SSH queue or by email.",
   "owner": {
     "name": "Joffree AI"
   },
@@ -8,7 +8,7 @@
     {
       "name": "muse-pool",
       "source": "./",
-      "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email."
+      "description": "Let Claude Code hand tasks to Muse, Meta's agent app, over an SSH queue or by email."
     }
   ]
 }

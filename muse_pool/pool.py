@@ -1,18 +1,15 @@
 """What `muse-task` does: look at the workers, hand a task to one, follow it, fetch its result, cancel it.
 
-The three kinds of worker keep a task differently (`config.py`). This module hides that from the caller:
+The two kinds of worker keep a task differently (`config.py`). This module hides that from the caller:
 
 - a gate worker's task is a folder: `inbox/<id>/` holds `task.md` and `in/`. The worker's files come back in `out/`, next
-  to a `result.md` and a one-word `status`, in the folder under `done/` or `failed/`;
-- a shell worker's task is one file, `inbox/<id>.md`, with its input and output files in a folder of their own, and a
-  `<id>.result.md` beside the task file when it ends;
+  to a `result.md` and a one-word `status`, in the folder under `done/` or `failed/`. `runs.py` says when its agent is
+  woken for a task, and ends a task that the agent will not end;
 - a mail worker's task is an email (`mail.py`). Its record, `<root>/<id>/`, is muse-task's own: what was sent, and the
-  reply's `result.md` and `out/` once the reply has been read.
+  reply's `result.md` and `out/` once the reply has been read. Its text ends with the request for the allowance block
+  (`allowance.py`). When muse-task reads a reply, it keeps the reading the block gives, for `inspect`.
 
 Everything a worker wrote is treated as untrusted: sizes are capped, strings are cleaned, and a symlink is never followed.
-
-Each task's text ends with the request for the allowance block (`allowance.py`). When muse-task reads a result, it keeps
-the reading the block gives, and `inspect` uses it for a worker that has no fresh `status.json`.
 
 Python 3.9 standard library only. POSIX only. Tests: tests/test_pool.py, tests/test_task.py, tests/test_mail.py.
 """
@@ -28,20 +25,20 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import allowance, config, keys, mail
+from . import allowance, config, keys, mail, runs
 from .paths import (CHUNK, Refused, atomic_write, check_id, clean, files_under, last_touch, make_private_folders,
-                    open_regular, split_relpath, task_folders)
+                    open_regular, read_front_matter, read_text, split_relpath, task_folders)
 
 MAX_INPUTS = 1 << 30               # all the input files of one task: 1 GiB
 MAX_FILES = config.MAX_FILES       # the input files of one task: 1000
-ALIVE_MAX = 180                    # a heartbeat older than 3 minutes: the worker is not running
+ALIVE_MAX = 300                    # a heartbeat older than 5 minutes: the worker's hook is not running
 STATUS_MAX = 600                   # an allowance report older than 10 minutes says nothing about now
 STATUS_BYTES = 4096
 WEEKLY_LIMIT = 95                  # a worker that has used 95% of its weekly allowance is passed over
 FUTURE_SLACK = 300                 # a time this far ahead of ours is a clock that is wrong, not a fresh one
 POLL_EVERY = 2                     # `wait` looks every 2 seconds
 MAIL_POLL_EVERY = 30               # and every 30 seconds for a mail task: each look is a login to the mailbox
-GRACE = 60                         # `wait` waits a minute past the deadline, for the worker to mark the task expired
+GRACE = 60                         # `wait` waits a minute past the deadline, and past the end of a run it cut into
 DEFAULT_WAIT = 2 * 3600            # `wait` for a task with no readable deadline
 WHERE = ("inbox", "claimed", "done", "failed")      # the order a task travels in
 DURATION_RE = re.compile(r"(?:([0-9]{1,6})d)?(?:([0-9]{1,6})h)?(?:([0-9]{1,6})m)?(?:([0-9]{1,6})s)?")
@@ -61,7 +58,7 @@ class NoWorker(Refused):
 # --- small things
 
 def display_path(path):
-    """A path as the settings file and a shell worker's tasks write it: `~/...` under the home folder, else absolute."""
+    """A path as the settings file writes it: `~/...` under the home folder, else absolute."""
     path = Path(os.path.normpath(str(path)))
     try:
         relative = path.relative_to(Path.home())
@@ -103,32 +100,6 @@ def is_real_file(path):
         return False
 
 
-def read_text(path, limit):
-    """At most `limit` bytes of a regular file as text, or None when it is not there, not a regular file, or too long."""
-    try:
-        with open_regular(path, "file") as stream:
-            data = stream.read(limit + 1)
-    except (Refused, OSError):
-        return None
-    return None if len(data) > limit else data.decode("utf-8", "replace")
-
-
-def read_front_matter(path, limit=8192):
-    """{key: value} from the `key: value` lines between the first two `---` lines of a file. {} when there are none."""
-    text = read_text(path, limit)
-    lines = text.splitlines() if text else []
-    if not lines or lines[0].strip() != "---":
-        return {}
-    found = {}
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return found
-        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):[ \t]*(.*)", line)
-        if match:
-            found[match.group(1)] = match.group(2).strip().strip("\"'")
-    return {}
-
-
 def write_settings(data):
     path = config.settings_path()
     make_private_folders(path.parent)
@@ -145,14 +116,18 @@ def queue_ready(worker):
 
 
 def count_tasks(worker, where):
-    folder = worker.root / where
-    if worker.kind == "gate":
-        return len(task_folders(folder))
-    try:
-        names = os.listdir(folder)
-    except FileNotFoundError:
-        return 0
-    return sum(1 for name in names if name.endswith(".md") and config.is_id(name[:-3]))
+    return len(task_folders(worker.root / where))
+
+
+def ignored_wakes(worker):
+    """How many wakes the worker's agent has not answered, when it is two or more, else 0. One may still be starting."""
+    most = 0
+    for task_id in task_folders(worker.root / "claimed"):
+        try:
+            most = max(most, runs.Runs(worker.root / "claimed" / task_id).unanswered)
+        except OSError:
+            continue                                   # it moved on a moment ago
+    return most if most > 1 else 0
 
 
 def read_heartbeat(root, now):
@@ -220,50 +195,52 @@ def read_report(root, now):
 
 
 def judge_allowance(report):
-    """("good" | "none" | "bad", a note): can the report's account take another task?"""
+    """("good" | "none" | "bad", a note): can the report's account take another task? A report that says nothing sure
+    about now counts as none: a worker is passed over only when it is known to be out of allowance."""
     if not report["present"]:
         return "none", "no allowance report"
     if report["problem"]:
-        return "bad", report["problem"]
+        return "none", report["problem"]
     if report["age"] > STATUS_MAX:
-        return "bad", f"the allowance report is {fmt_age(report['age'])} old"
-    if not report["ok"]:
-        return "bad", "the allowance check failed" + (f": {report['error']}" if report["error"] else "")
+        return "none", f"the allowance report is {fmt_age(report['age'])} old"
     weekly = report["weekly_used_percent"]
-    if weekly is None:
-        return "bad", "the allowance report has no weekly percentage"
+    if not report["ok"] or weekly is None:
+        return "none", report["error"] or "the allowance report has no weekly percentage"
     if weekly >= WEEKLY_LIMIT:
         return "bad", f"{fmt_percent(weekly)} of the weekly allowance is used"
     return "good", f"{fmt_percent(weekly)} of the weekly allowance used"
 
 
 def judge_reading(reading, now):
-    """("good" | "bad", a note) from the reading that a result's allowance block gave, or None when it says nothing
-    about now. A reading at or over the limit holds until its weekly reset; one under the limit, only while it is fresh."""
+    """("good" | "bad", a note) from the reading that a reply's allowance block gave, or None when it says nothing
+    about now. A reading at or over the limit holds until its weekly reset; one under the limit, or one whose reset is
+    not known (its zone was a name), only while it is fresh."""
     age = int((now - config.parse_iso(reading["checked_at"])).total_seconds())
     if age < -FUTURE_SLACK:
         return None
     weekly, resets = reading["weekly_used_percent"], reading["weekly_resets_at"]
-    if weekly >= WEEKLY_LIMIT:
+    if weekly >= WEEKLY_LIMIT and resets is not None:
         if config.parse_iso(resets) <= now:
             return None
         return "bad", f"{fmt_percent(weekly)} of the weekly allowance is used (a result said so), until {resets}"
     if age > STATUS_MAX:
         return None
+    if weekly >= WEEKLY_LIMIT:
+        return "bad", f"{fmt_percent(weekly)} of the weekly allowance is used (a result said so)"
     return "good", f"{fmt_percent(weekly)} of the weekly allowance used (a result said so)"
 
 
 def judge_view(view, report, reading, now):
-    """Set the view's allowance from a fresh status.json, else from the last result's reading, else from what there is."""
-    fresh = report is not None and report["present"] and not report["problem"] and report["age"] <= STATUS_MAX
-    judged = None if fresh or reading is None else judge_reading(reading, now)
-    if judged:
-        (view["allowance"], view["allowance_note"]), view["resets_at"] = judged, reading["weekly_resets_at"]
-        view["allowance_from"], view["reading"] = "result", reading
-    elif report is not None:
+    """Set the view's allowance: a gate worker's from its report, a mail worker's from its last reply's reading."""
+    if report is not None:
         view["allowance"], view["allowance_note"] = judge_allowance(report)
         view["resets_at"] = report["weekly_resets_at"]
         view["allowance_from"] = "status.json" if report["present"] else None
+        return
+    judged = None if reading is None else judge_reading(reading, now)
+    if judged:
+        (view["allowance"], view["allowance_note"]), view["resets_at"] = judged, reading["weekly_resets_at"]
+        view["allowance_from"], view["reading"] = "result", reading
 
 
 def inspect(worker, now=None, readings=None):
@@ -288,7 +265,7 @@ def inspect(worker, now=None, readings=None):
         view["heartbeat_age"], view["state"] = read_heartbeat(worker.root, now)
         stopped = view["state"] == "stopped" or os.path.lexists(worker.root / "STOP")
         view["report"] = read_report(worker.root, now)
-        judge_view(view, view["report"], readings.get(worker.name), now)
+        judge_view(view, view["report"], None, now)
     if not worker.enabled:
         view["why_not"] = "turned off in the settings"
     elif not ready and worker.kind == "mail":
@@ -303,6 +280,8 @@ def inspect(worker, now=None, readings=None):
         view["why_not"] = "no heartbeat"
     elif view["heartbeat_age"] > ALIVE_MAX:
         view["why_not"] = f"no heartbeat for {fmt_age(view['heartbeat_age'])}"
+    elif ignored_wakes(worker):
+        view["why_not"] = f"its agent did not start after {ignored_wakes(worker)} wakes"
     view["usable"] = view["why_not"] is None
     return view
 
@@ -310,9 +289,8 @@ def inspect(worker, now=None, readings=None):
 def decide(views):
     """Mark each view `eligible` for a task that is not addressed to a worker, with the `reason`.
 
-    A worker whose allowance is good (`judge_view`: a fresh status.json that is true and under 95%, else a result's
-    reading) is eligible. A worker with no report and no reading is eligible only when no worker with a good allowance
-    can take the task.
+    A worker whose allowance is good (`judge_view`) is eligible. A worker whose allowance is not known is eligible only
+    when no worker with a good allowance can take the task.
     """
     reporting = any(view["usable"] and view["allowance"] == "good" for view in views)
     for view in views:
@@ -323,9 +301,9 @@ def decide(views):
         elif view["allowance"] == "bad":
             view["eligible"], view["reason"] = False, view["allowance_note"]
         elif reporting:
-            view["eligible"], view["reason"] = False, "no allowance report, and a worker that reports one can take the task"
+            view["eligible"], view["reason"] = False, f"{view['allowance_note']}, and a worker that reports one can take the task"
         else:
-            view["eligible"], view["reason"] = True, "no allowance report (used because no worker with a report can take the task)"
+            view["eligible"], view["reason"] = True, f"{view['allowance_note']} (used because no worker with a report can take the task)"
     return views
 
 
@@ -371,42 +349,24 @@ class Turn:
 # --- tasks: find one, say how it stands
 
 class Found:
-    """Where a task is: its worker, its place in the queue, and the folder (gate) or file (shell) that is the task.
-    A mail task's place is "mail", and its path is its record folder."""
+    """Where a task is: its worker, its place in the queue, and its folder. A mail task's place is "mail", and its folder
+    is its record."""
 
     def __init__(self, worker, task_id, place, path):
         self.worker, self.id, self.place, self.path = worker, task_id, place, path
 
     def result_file(self):
-        if self.worker.kind in ("gate", "mail"):
-            return self.path / "result.md"
-        return self.worker.root / self.place / f"{self.id}.result.md"
+        return self.path / "result.md"
 
     def outputs_folder(self):
-        if self.worker.kind in ("gate", "mail"):
-            return self.path / "out"
-        return self.worker.files / "out" / self.id
-
-    def cancel_marker(self):
-        if self.worker.kind == "gate":
-            return self.path / "cancel"
-        if self.worker.kind == "mail":
-            return self.path / "cancelled"
-        return self.worker.root / "claimed" / f"{self.id}.cancel"
+        return self.path / "out"
 
 
 def id_in_use(workers, task_id):
     """A task with this id is anywhere in any worker's queue, or has a record of any mail worker, whatever its state."""
     for worker in workers:
-        if worker.kind == "mail":
-            if os.path.lexists(worker.root / task_id):
-                return True
-            continue
-        names = [task_id] if worker.kind == "gate" else [f"{task_id}.md", f"{task_id}.result.md", f"{task_id}.cancel"]
-        for place in config.QUEUE_FOLDERS:
-            if any(os.path.lexists(worker.root / place / name) for name in names):
-                return True
-        if worker.kind == "shell" and any(os.path.lexists(worker.files / sub / task_id) for sub in ("in", "out")):
+        places = [worker.root] if worker.kind == "mail" else [worker.root / name for name in config.QUEUE_FOLDERS]
+        if any(os.path.lexists(place / task_id) for place in places):
             return True
     return False
 
@@ -420,14 +380,8 @@ def locate(workers, task_id):
                 return Found(worker, task_id, "mail", worker.root / task_id)
             continue
         for place in WHERE:
-            if worker.kind == "gate":
-                path = worker.root / place / task_id
-                if is_real_dir(path):
-                    return Found(worker, task_id, place, path)
-            else:
-                path = worker.root / place / f"{task_id}.md"
-                if is_real_file(path):
-                    return Found(worker, task_id, place, path)
+            if is_real_dir(worker.root / place / task_id):
+                return Found(worker, task_id, place, worker.root / place / task_id)
     return None
 
 
@@ -436,23 +390,16 @@ def ended_status(found):
     if found.worker.kind == "mail":
         reply = mail.read_reply(found.path)
         return reply["status"] if reply else "cancelled" if mail.has_marker(found.path, "cancelled") else None
-    if found.worker.kind == "gate":
-        text = read_text(found.path / "status", 64)
-        word = text.strip() if text else None
-    else:
-        word = read_front_matter(found.result_file()).get("status")
+    text = read_text(found.path / "status", 64)
+    word = text.strip() if text else None
     if found.place == "done":
         return word if word in config.ENDED_IN_DONE else "done"
     return word if word in config.STATUSES and word not in config.ENDED_IN_DONE else "failed"
 
 
-def task_file(found):
-    return found.path / "task.md" if found.worker.kind == "gate" else found.path
-
-
 def keep_reading(info, found, checked):
-    """Keep the reading of the allowance block at the end of an ended task's result, for `inspect`. A block that does
-    not parse is noted, and records nothing."""
+    """Keep the reading of the allowance block at the end of a mail task's reply, for `inspect`. A block that does not
+    parse is noted, and records nothing."""
     text = read_text(found.result_file(), config.MAX_TEXT)
     if not text or allowance.START not in text:
         return
@@ -468,15 +415,6 @@ def keep_reading(info, found, checked):
         info["allowance"] = reading
 
 
-def written_at(path, now):
-    """When a worker wrote a file, by its mtime, never later than now."""
-    try:
-        moment = datetime.fromtimestamp(os.lstat(path).st_mtime, timezone.utc).replace(microsecond=0)
-    except OSError:
-        return now
-    return min(moment, now)
-
-
 def mail_info(found, network, now):
     """A mail task's info. Reading its state may read the mailbox once (`mail.settle`)."""
     settled = mail.settle(found.worker, found.path, found.id, network or mail.NETWORK, now)
@@ -489,6 +427,19 @@ def mail_info(found, network, now):
     return info
 
 
+def quiet_worker_note(worker, now):
+    """Why a task that has not ended may wait: its worker's hook does not ask for work, or its agent does not start.
+    None when neither is so."""
+    age, _ = read_heartbeat(worker.root, now)
+    if age is None or age > ALIVE_MAX:
+        quiet = "has no heartbeat" if age is None else f"has had no heartbeat for {fmt_age(age)}"
+        return f"{worker.name} {quiet}: the task waits until its hook runs again. `muse-task cancel` takes it back"
+    ignored = ignored_wakes(worker)
+    if ignored:
+        return f"{worker.name}'s agent did not start after {ignored} wakes. `muse-task cancel` takes the task back"
+    return None
+
+
 def task_info(workers, task_id, network=None, now=None):
     """How a task stands: id, worker, state (waiting, claimed, or the status it ended with), deadline, and more.
 
@@ -496,33 +447,35 @@ def task_info(workers, task_id, network=None, now=None):
     """
     check_id(task_id)
     found = locate(workers, task_id)
+    if found and found.place in ("inbox", "claimed"):
+        with runs.locked(found.worker.root):
+            runs.settle(found.worker.root, (now or config.now_utc()).timestamp())      # it may have run out of time
+        found = locate(workers, task_id)
     if found is None:
         raise NotFound(f"no task {task_id} (it may have been cancelled before a worker took it)")
     if found.worker.kind == "mail":
         return mail_info(found, network, now)
-    if found.place == "inbox":
-        state = "waiting"
-    elif found.place == "claimed":
-        state = "claimed"
-    else:
-        state = ended_status(found)
-    info = {"id": task_id, "worker": found.worker.name, "kind": found.worker.kind, "state": state,
-            "deadline": read_front_matter(task_file(found)).get("deadline"), "timed_out": False}
-    if state == "claimed":
-        info["cancel_requested"] = os.path.lexists(found.cancel_marker())
-        if found.worker.kind == "gate":
-            try:
-                info["age"] = max(0, int(time.time() - last_touch(found.path)))
-            except OSError:
-                pass
-    if state in config.STATUSES:
-        keep_reading(info, found, written_at(found.result_file(), (now or config.now_utc()).replace(microsecond=0)))
+    state = {"inbox": "waiting", "claimed": "claimed"}.get(found.place) or ended_status(found)
+    info = {"id": task_id, "worker": found.worker.name, "kind": "gate", "state": state,
+            "deadline": read_front_matter(found.path / "task.md").get("deadline"), "timed_out": False}
+    try:
+        info["runs"] = runs.Runs(found.path).count
+        if state == "claimed":
+            info["cancel_requested"] = os.path.lexists(found.path / "cancel")
+            info["age"] = max(0, int(time.time() - last_touch(found.path)))      # since the agent's last call
+    except OSError:                                    # it moved on a moment ago: the next look tells
+        pass
+    if state in ("waiting", "claimed"):
+        note = quiet_worker_note(found.worker, now or config.now_utc())
+        if note:
+            info["notes"] = [note]
     return info
 
 
 def wait(workers, task_id, timeout=None, sleep=time.sleep, clock=time.monotonic, network=None, on_note=None):
-    """Look every 2 seconds (every 30 for a mail task) until the task ends. Without a timeout, wait until a minute past
-    its deadline. `on_note` is told each new note, such as a mailbox that could not be read.
+    """Look every 2 seconds (every 30 for a mail task) until the task ends. Without a timeout, wait until its deadline is
+    past, and with it any run that began before it. `on_note` is told each new note, such as a mailbox that could not be
+    read or a worker that has gone quiet.
 
     Returns the task's info; `timed_out` is true when the wait ended and the task had not.
     """
@@ -530,14 +483,16 @@ def wait(workers, task_id, timeout=None, sleep=time.sleep, clock=time.monotonic,
     while True:
         info = task_info(workers, task_id, network)
         for note in info.get("notes", ()):
-            if on_note and note not in told:
-                told.add(note)
+            kind = re.sub(r"[0-9]+", "", note)         # one note about a quiet worker, not one for each minute
+            if on_note and kind not in told:
+                told.add(kind)
                 on_note(note)
         if info["state"] in config.STATUSES:
             return info
         if limit is None:
             due = config.parse_iso(info["deadline"])
-            limit = DEFAULT_WAIT if due is None else max(0, (due - config.now_utc()).total_seconds()) + GRACE
+            last_run = 0 if info["kind"] == "mail" else runs.START_LIMIT + runs.RUN_OVER
+            limit = DEFAULT_WAIT if due is None else max(0, (due - config.now_utc()).total_seconds()) + last_run + GRACE
         left = limit - (clock() - started)
         if left <= 0:
             info["timed_out"] = True
@@ -649,22 +604,10 @@ def checked_size(text):
     return data
 
 
-def gate_task_text(task_id, created_by, created, due, title, instructions):
-    """A gate task's task.md, and the task part of a mail task's email: the front matter, the instructions, and the
-    request for the allowance block."""
+def task_text(task_id, created_by, created, due, title, instructions):
+    """A task's task.md: the front matter and the instructions."""
     extra = [f"title: {json.dumps(title, ensure_ascii=False)}"] if title else []
-    return (front_matter(task_id, created_by, created, due, extra) + "\n\n" + instructions.rstrip("\n") + "\n\n"
-            + allowance.REQUEST + "\n")
-
-
-def shell_task_text(task_id, created_by, created, due, title, instructions, read_path, write_path):
-    extra = ["allowed_actions: [read_mac, write_mac]", "read_paths:", f"  - {yaml_scalar(read_path)}",
-             "write_paths:", f"  - {yaml_scalar(write_path)}"]
-    body = ([f"# {title}"] if title else [])
-    body.append(f"The task's input files are in {read_path} and its output files go in {write_path}.")
-    body.append(instructions.rstrip("\n"))
-    body.append(allowance.REQUEST)
-    return front_matter(task_id, created_by, created, due, extra) + "\n\n" + "\n\n".join(body) + "\n"
+    return front_matter(task_id, created_by, created, due, extra) + "\n\n" + instructions.rstrip("\n") + "\n"
 
 
 def require_queue(worker):
@@ -685,32 +628,6 @@ def build_gate_task(worker, task_id, text, staged):
         os.rename(building, worker.root / "inbox" / task_id)
     except BaseException:
         shutil.rmtree(building, ignore_errors=True)
-        raise
-
-
-def build_shell_task(worker, task_id, text, staged):
-    """The inputs and the empty output folder first, then the task file into tmp/ and one rename into inbox/."""
-    require_queue(worker)
-    inputs, outputs = worker.files / "in" / task_id, worker.files / "out" / task_id
-    made, scrap = [], worker.root / "tmp" / f"{task_id}.md"
-    try:
-        for folder in (inputs, outputs):
-            make_private_folders(folder.parent)
-            os.mkdir(folder, 0o700)
-            made.append(folder)
-        for relative, source, _ in staged:
-            copy_file(source, inputs / relative)
-        handle = os.open(scrap, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(text)
-        os.rename(scrap, worker.root / "inbox" / f"{task_id}.md")
-    except BaseException:
-        for folder in made:
-            shutil.rmtree(folder, ignore_errors=True)
-        try:
-            os.unlink(scrap)
-        except OSError:
-            pass
         raise
 
 
@@ -793,8 +710,9 @@ def submit(workers, instructions, inputs=(), deadline="2h", worker_name="auto", 
     if id_in_use(workers, task_id):
         raise Refused(f"a task with the id {task_id} exists already")
     staged = stage_inputs(inputs)
-    gate_text = checked_size(gate_task_text(task_id, created_by, now, due, title, instructions))
-    parcel = Parcel(task_id, title, gate_text.decode("utf-8"), staged, now)
+    text = task_text(task_id, created_by, now, due, title, instructions)
+    task_file = checked_size(text)
+    parcel = Parcel(task_id, title, f"{text}\n{allowance.REQUEST}\n", staged, now)
     readings = allowance.load()
     notes, views = [], [inspect(worker, now, readings) for worker in workers]
     for view in views:
@@ -825,12 +743,7 @@ def submit(workers, instructions, inputs=(), deadline="2h", worker_name="auto", 
             tell(f"{worker.name}: the task's email could not be sent ({failure}): trying the next eligible worker")
         view["usable"], view["why_not"] = False, f"its email could not be sent ({failure})"
         decide(views)
-    if worker.kind == "gate":
-        build_gate_task(worker, task_id, gate_text, staged)
-    else:
-        text = shell_task_text(task_id, created_by, now, due, title, instructions,
-                               display_path(worker.files / "in" / task_id), display_path(worker.files / "out" / task_id))
-        build_shell_task(worker, task_id, checked_size(text), staged)
+    build_gate_task(worker, task_id, task_file, staged)
     return {"id": task_id, "worker": worker.name, "notes": notes}
 
 
@@ -860,11 +773,6 @@ def fetch(workers, task_id, destination, network=None):
             "bytes": total, "result": is_real_file(target / "result.md"), "notes": info.get("notes", [])}
 
 
-def remove_folder(path):
-    if is_real_dir(path):
-        shutil.rmtree(path, ignore_errors=True)
-
-
 def cancel_mail(found, network, now=None):
     """Read the mailbox once, for a reply that ended the task already; then mark the task cancelled and send the cancel
     email in the task's thread (`mail.cancel`). The task counts as cancelled at once. Replies that come later are
@@ -878,51 +786,42 @@ def cancel_mail(found, network, now=None):
 
 
 def cancel(workers, task_id, network=None):
-    """Take a waiting task back, or ask the worker that has claimed it to stop at its next safe point. A mail task is
-    cancelled by email, and counts as cancelled at once."""
+    """Take a waiting task back, or stop the worker that has it: at once when its agent has not started or its run is
+    over, else at the agent's next call. A mail task is cancelled by email, and counts as cancelled at once."""
     check_id(task_id)
-    for attempt in range(2):
-        found = locate(workers, task_id)
+    found = locate(workers, task_id)
+    if found is None:
+        raise NotFound(f"no task {task_id}")
+    if found.worker.kind == "mail":
+        return cancel_mail(found, network)
+    root, done = found.worker.root, {"id": task_id, "worker": found.worker.name}
+    with runs.locked(root):
+        found = locate([found.worker], task_id)          # it may have moved on a moment ago
         if found is None:
             raise NotFound(f"no task {task_id}")
-        if found.worker.kind == "mail":
-            return cancel_mail(found, network)
-        if found.place not in ("inbox", "claimed"):
-            raise Refused(f"the task has ended already: {ended_status(found)}")
-        worker = found.worker
         if found.place == "inbox":
-            scrap = worker.root / "tmp" / f"{task_id}.cancelled-{config.random_suffix(6)}"
-            try:
-                os.rename(found.path, scrap)      # a worker that claims it at the same moment loses, or wins, cleanly
-            except OSError:
-                continue                          # it was claimed an instant ago: look again
-            if worker.kind == "gate":
-                shutil.rmtree(scrap, ignore_errors=True)
-            else:
-                os.unlink(scrap)
-                remove_folder(worker.files / "in" / task_id)
-                remove_folder(worker.files / "out" / task_id)
-            return {"id": task_id, "worker": worker.name, "was": "waiting", "result": "removed"}
-        try:
-            atomic_write(found.cancel_marker(), f"cancel requested {config.iso()}\n".encode("utf-8"))
-        except OSError:
-            continue                              # it ended an instant ago: look again
-        return {"id": task_id, "worker": worker.name, "was": "claimed", "result": "cancel requested"}
-    raise Refused("the task kept moving while it was being cancelled: try again")
+            scrap = root / "tmp" / f"{task_id}.cancelled-{config.random_suffix(6)}"
+            os.rename(found.path, scrap)
+            shutil.rmtree(scrap, ignore_errors=True)
+            return dict(done, was="waiting", result="removed")
+        if found.place != "claimed":
+            raise Refused(f"the task has ended already: {ended_status(found)}")
+        if runs.Runs(found.path).working(time.time()):
+            atomic_write(found.path / "cancel", f"cancel requested {config.iso()}\n".encode("utf-8"))
+            return dict(done, was="claimed", result="cancel requested")
+        runs.end(root, "claimed", task_id, "cancelled", "it was cancelled")
+        return dict(done, was="claimed", result="cancelled")
 
 
 # --- init
 
 def make_queue(worker):
-    """A gate or shell worker's queue folders, or a mail worker's folder for its task records."""
+    """A gate worker's queue folders, or a mail worker's folder for its task records."""
     if worker.kind == "mail":
         make_private_folders(worker.root)
         return
     for name in config.QUEUE_FOLDERS:
         make_private_folders(worker.root / name)
-    if worker.kind == "shell":
-        make_private_folders(worker.files / "in")
-        make_private_folders(worker.files / "out")
 
 
 MAIL_OPTIONS = {"mailbox": "--mailbox", "sender": "--sender", "login": "--login", "smtp": "--smtp", "imap": "--imap",
@@ -956,12 +855,12 @@ def same_mail_setting(worker, key, value):
     return value == getattr(worker, key)
 
 
-def init_worker(name, kind=None, root=None, files=None, key_text=None, today=None, mail_settings=None, platform=None):
+def init_worker(name, kind=None, root=None, key_text=None, today=None, mail_settings=None, platform=None):
     """Put a worker in the settings file (if it is not there), make its queue folders, and, for a gate worker whose public
     key is given, make the line the owner adds to `~/.ssh/authorized_keys`. Nothing in `~/.ssh` is touched.
 
-    `kind`, `root` and `files` are None when they were not given: a worker that is listed already keeps its entry, and
-    anything given must agree with it. When `kind` is None and `mailbox` or `sender` is given, `kind` defaults to `mail`
+    `kind` and `root` are None when they were not given: a worker that is listed already keeps its entry, and anything
+    given must agree with it. When `kind` is None and `mailbox` or `sender` is given, `kind` defaults to `mail`
     (with Gmail's servers when the login is a Gmail address, and on macOS the keychain password command). A login at
     another domain must name its servers: the defaults would send its password to Google. A key that cannot be used is refused before
     anything is changed. `mail_settings` holds a mail worker's settings ({"mailbox": ..., "password_command": [...], ...});
@@ -970,7 +869,6 @@ def init_worker(name, kind=None, root=None, files=None, key_text=None, today=Non
     if not config.is_id(name):
         raise Refused(f"a worker's name matches {config.ID_RE.pattern}, such as muse-2")
     platform = sys.platform if platform is None else platform
-    shell_key = f"{name} is a shell worker: its key opens a shell, and this pool does not restrict it"
     mail_key = f"{name} is a mail worker: it has no key, and muse-task reaches it by email"
     mail_settings = {key: value for key, value in (mail_settings or {}).items() if value is not None}
     for key in mail_settings:
@@ -982,8 +880,6 @@ def init_worker(name, kind=None, root=None, files=None, key_text=None, today=Non
         effective_kind = "mail"
     parsed = None
     if key_text is not None:
-        if effective_kind == "shell":
-            raise Refused(shell_key)
         if effective_kind == "mail":
             raise Refused(mail_key)
         parsed = keys.parse_public_key(key_text, name, today)
@@ -1002,8 +898,6 @@ def init_worker(name, kind=None, root=None, files=None, key_text=None, today=Non
                 entry["kind"] = effective_kind
             if root:
                 entry["root"] = display_path(config.location(root, "--root"))
-            if files:
-                entry["files"] = display_path(config.location(files, "--files"))
             if effective_kind == "mail":
                 merged = dict(mail_settings)
                 login = merged.get("login") or merged.get("sender")
@@ -1035,8 +929,6 @@ def init_worker(name, kind=None, root=None, files=None, key_text=None, today=Non
                 raise Refused(f"{name} is listed as a {worker.kind} worker: change the settings file to change that")
             if root and config.location(root, "--root") != worker.root:
                 raise Refused(f"{name} is listed with another root: change the settings file to change that")
-            if files and (worker.files is None or config.location(files, "--files") != worker.files):
-                raise Refused(f"{name} is listed with other files: change the settings file to change that")
             if mail_settings and worker.kind != "mail":
                 raise Refused(f"{name} is listed as a {worker.kind} worker, which has no {first_option}")
             for key, value in mail_settings.items():
@@ -1046,8 +938,6 @@ def init_worker(name, kind=None, root=None, files=None, key_text=None, today=Non
         raise Refused(str(error)) from None
     if parsed and worker.kind == "mail":
         raise Refused(mail_key)
-    if parsed and worker.kind != "gate":
-        raise Refused(shell_key)
     make_queue(worker)
     result = {"worker": worker, "added": added, "settings": str(config.settings_path()), "line": None,
               "fingerprint": None, "platform": platform, "used_keychain_default": used_keychain_default}

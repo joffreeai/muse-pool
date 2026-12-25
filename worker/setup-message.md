@@ -1,11 +1,11 @@
 # Join the pool as worker `<worker>`
 
-This message is from your owner, the person who sent it to you. It is for a Muse worker that has just been made, so it
-assumes you remember nothing. Read all of it before you do anything.
+This message is from your owner, the person who sent it to you. It is for a Muse worker that has not joined the pool yet,
+so it assumes you remember nothing. Read all of it before you do anything.
 
-Your owner keeps a queue of tasks on their computer. They want you to take tasks from it and do them in your own cloud
+Your owner keeps a queue of tasks on their computer. They want you to take tasks from it and do them on your own cloud
 computer. This message sets up the connection to the queue. It is step 1 of 2. When it is done, stop and report. Your
-owner sends the charter and the hook in later messages, after they have approved you. Install nothing from them before then.
+owner sends the hook and charter in a second message, after they approve this setup. Install nothing from them before then.
 
 Your name in the pool is `<worker>`. Use exactly this name.
 
@@ -20,7 +20,7 @@ Your name in the pool is `<worker>`. Use exactly this name.
 4. **Do not go round a block.** If an app refuses something, ask your owner. Do not use app control or screen
    automation to get past it.
 5. **Your key is a restricted key.** It starts one program on your owner's computer, the gate of the queue. The gate takes
-   seven verbs and nothing else. You get no shell. Do not try to get one, and do not try other commands.
+   six verbs and nothing else. You get no shell. Do not try to get one, and do not try other commands.
 6. **Keep credentials out of sight.** The proxy login of your cloud computer is in the environment variable `HTTPS_PROXY`.
    Never print it, log it, or copy it into a file.
 7. **Take only the access this role needs.** Do not connect any account to yourself for this setup.
@@ -62,7 +62,7 @@ check that you are connected and that your owner's computer is in the list. Note
 
 ## Step 3: wait for your owner
 
-Your owner now does their part. Tell them what it is:
+Your owner does their part here. Tell them what it is:
 
 1. Their computer is awake, and Tailscale on it is connected to the same tailnet with incoming connections allowed.
 2. Remote Login is on, for their own user only.
@@ -73,10 +73,11 @@ Your owner now does their part. Tell them what it is:
 
 Do not go on until you have all three. Keep using exactly the address you are given.
 
-## Step 4: install the proxy helper and the wrapper
+## Step 4: install the helper files and the gate wrapper
 
-Make the folder `~/workspace/ssh-mac`. Put the two files below in it, with the names shown, and make both executable.
-In `mac-ssh.sh`, replace the two `REPLACE...` values with the user name and the address your owner sent.
+Make the folders `~/workspace/ssh-mac` and `~/workspace/muse-pool`. Put the three files below in them, with the exact
+paths shown, and make all three executable (`chmod +x`). In `mac-ssh.sh`, replace the two `REPLACE...` values with the
+user name and the address your owner sent.
 
 `~/workspace/ssh-mac/proxy_connect.py`:
 
@@ -173,7 +174,7 @@ if __name__ == "__main__":
 ```sh
 #!/bin/sh
 # Runs one command on the owner's computer: over the owner's tailnet, through Muse's proxy, with the host key pinned.
-# Usage: mac-ssh.sh '<command>'        for the pool: mac-ssh.sh 'poll 55'
+# Usage: mac-ssh.sh '<command>'        for the pool: ~/workspace/muse-pool/gate watch
 # Set the two lines below before the first use.
 OWNER_USER="REPLACE-WITH-THE-USER-NAME-ON-THE-OWNERS-COMPUTER"
 OWNER_ADDRESS="REPLACE-WITH-THE-OWNERS-TAILNET-ADDRESS"
@@ -192,6 +193,23 @@ exec ssh \
   "$OWNER_USER@$OWNER_ADDRESS" "$@"
 ```
 
+`~/workspace/muse-pool/gate`:
+
+```python
+#!/usr/bin/env python3
+"""gate VERB [ARGUMENT...]: one request to the task queue on your owner's computer, over the SSH connection of mac-ssh.sh."""
+import os
+import shlex
+import sys
+
+MAC_SSH = os.path.expanduser("~/workspace/ssh-mac/mac-ssh.sh")
+# Empty for a key that can start only muse-gate. For a key that opens a shell: the path of muse-gate on your owner's
+# computer, and your name in the pool, as in ["muse-pool/bin/muse-gate", "muse-1"].
+BEFORE = []
+
+os.execv(MAC_SSH, [MAC_SSH, shlex.join(BEFORE + sys.argv[1:])])
+```
+
 ## Step 5: the first connection, and the host key
 
 `ssh-keyscan` cannot use a proxy command, so record the host key with one real connection. It uses `accept-new` this once.
@@ -204,7 +222,7 @@ ssh -o "ProxyCommand=$HOME/workspace/ssh-mac/proxy_connect.py %h %p" \
   -o StrictHostKeyChecking=accept-new \
   -o "UserKnownHostsFile=$HOME/workspace/ssh-mac/known_hosts" \
   -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=30 \
-  USER@ADDRESS poll
+  USER@ADDRESS check < /dev/null
 ssh-keygen -lf ~/workspace/ssh-mac/known_hosts
 ```
 
@@ -217,18 +235,19 @@ ssh-keygen -lf ~/workspace/ssh-mac/known_hosts
 ## Step 6: check the gate
 
 ```sh
-~/workspace/ssh-mac/mac-ssh.sh 'poll'
+~/workspace/muse-pool/gate watch < /dev/null
 ```
 
-The answer is `state=ok`, and then a line for each task. Your key cannot run `whoami` or any other command: the gate
-answers `refused: unknown verb` to those, and that is right.
+This waits up to 50 seconds when no task is waiting, then prints one line: `silent: ` and a reason, such as
+`silent: no task is waiting`. Your key cannot run `whoami` or any other command: the gate answers `refused: unknown verb`
+to those, and that is right.
 
 ## Step 7: report, and stop
 
 Tell your owner, in one message: your worker name `<worker>`, your key's fingerprint, your tailnet device name and
-address, whether the host fingerprint matched, and the answer of `poll`. Then stop. Do not install a charter or a hook
-until your owner sends them and says to install them. Write one line in your memory that the connection was set up, with
-the date.
+address, whether the host fingerprint matched, and the line `gate watch` printed. Then stop. Do not install a charter
+or a hook until your owner sends them and says to install them. Write one line in your memory that the connection was set
+up, with the date.
 
 ## If something goes wrong
 

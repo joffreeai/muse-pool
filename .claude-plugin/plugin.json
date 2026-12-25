@@ -1,7 +1,7 @@
 {
   "name": "muse-pool",
-  "version": "0.1.0",
-  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, by email.",
+  "version": "0.2.0",
+  "description": "Let Claude Code hand tasks to Muse, Meta's agent app, over an SSH queue or by email.",
   "author": {
     "name": "Joffree AI",
     "url": "https://joffree.ai"
@@ -12,8 +12,9 @@
   "keywords": [
     "muse",
     "meta",
+    "ssh",
+    "queue",
     "email",
-    "gmail",
     "tasks",
     "voice",
     "video"

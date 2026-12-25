@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
-from support import SKILL, FakeStdin, PoolTestCase, allowance, config, fake_key, task
+from support import SKILL, FakeStdin, PoolTestCase, config, fake_key, gate, runs, task
 
 
 class TaskCase(PoolTestCase):
@@ -39,15 +40,24 @@ class WorkersTests(TaskCase):
         self.alive("muse-2", state="stopped")
         self.assertRegex(self.cli("workers").lines[2], r"^muse-2\s+gate\s+\d+s ago, stopped\s+")
 
-    def test_a_worker_with_no_report_and_one_that_never_ran(self):
+    def test_a_worker_with_no_report_or_old_report_and_one_that_never_ran(self):
         self.alive("muse-2", age=1000)
         (self.worker("muse-1").root / "status.json").unlink()
         self.alive("muse-1")
         lines = self.cli("workers").lines
         self.assertRegex(lines[1], r"no report\s+0\s+0\s+yes \(no allowance report\)$")
         self.assertRegex(lines[2], r"^muse-2\s+gate\s+17m ago\s+.*no: no heartbeat for 17m$")
+        # An old or malformed report also counts as no report and does not block the only worker.
+        self.report("muse-1", age=1200)
+        self.assertRegex(self.cli("workers").lines[1], r"no report\s+0\s+0\s+yes \(no allowance report\)$")
         shutil.rmtree(self.worker("muse-2").root / "tmp")
         self.assertRegex(self.cli("workers").lines[2], r"^muse-2\s+gate\s+none\s+no report\s+-\s+-\s+no: its queue folders are missing")
+
+    def test_ignored_wakes_shows_in_workers_table(self):
+        folder = self.put_task("muse-1", "task-stuck", where="claimed")
+        stamp = config.iso()
+        (folder / "runs").write_text(f"{stamp} woken\n{stamp} woken\n")
+        self.assertIn("no: its agent did not start after 2 wakes", self.cli("workers").lines[1])
 
     def test_json_has_the_same_facts(self):
         data = json.loads(self.cli("workers", "--json").text)
@@ -88,7 +98,7 @@ class SubmitTests(TaskCase):
         run = self.cli("submit", "--instructions", "-", stdin="From a pipe.\n")
         self.assertEqual(run.code, 0, run.err)
         folder = self.worker("muse-1").root / "inbox" / run.text.split()[0]
-        self.assertTrue((folder / "task.md").read_text().endswith("\nFrom a pipe.\n\n" + allowance.REQUEST + "\n"))
+        self.assertTrue((folder / "task.md").read_text().endswith("\n\nFrom a pipe.\n"))
 
     def test_instructions_that_cannot_be_used_are_refused_with_exit_1(self):
         (self.home / "folder").mkdir()
@@ -125,25 +135,39 @@ class SubmitTests(TaskCase):
         self.assertIn("99% of the weekly allowance is used", run.err)
 
     def test_usage_mistakes_are_exit_2(self):
-        for argv in ([], ["bogus"], ["submit"], ["submit", "--bogus"], ["status"], ["fetch", "task-one"], ["wait"], ["wait", "x", "--timeout", "abc"]):
+        for argv in ([], ["bogus"], ["submit"], ["submit", "--bogus"], ["status"], ["fetch", "task-one"], ["wait"],
+                     ["wait", "x", "--timeout", "abc"], ["init", "muse-3", "--kind", "shell"],
+                     ["init", "muse-3", "--files", "~/f"]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.cli(*argv).code, 2)
 
 
 class FollowTests(TaskCase):
-    def finish(self, task_id, status, worker="muse-1"):
-        self.assertEqual(self.gate(f"claim {task_id}", worker=worker).code, 0)
-        self.assertEqual(self.gate(f"put {task_id} out/r.txt", b"R", worker=worker).code, 0)
-        self.assertEqual(self.gate(f"finish {task_id} {status}", b"result text", worker=worker).code, 0)
+    def wake_and_claim(self, task_id, worker="muse-1"):
+        with mock.patch.object(gate, "WATCH_SECONDS", 0):
+            watch = self.gate("watch", worker=worker)
+        self.assertEqual(watch.lines[0][:6], "wake: ", watch.lines)
+        self.assertEqual(self.gate(f"claim {task_id} 1", worker=worker).code, 0)
 
-    def test_status_lines_and_json(self):
+    def finish(self, task_id, status, worker="muse-1"):
+        self.wake_and_claim(task_id, worker=worker)
+        self.assertEqual(self.gate_put(f"{task_id} out/r.txt", b"R", worker=worker).code, 0)
+        if status in gate.AGENT_STATUSES:
+            self.assertEqual(self.gate_finish(f"{task_id} {status}", b"result text", worker=worker).code, 0)
+        else:
+            runs.end(self.worker(worker).root, "claimed", task_id, status, "ended by gate")
+
+    def test_status_lines_runs_and_json(self):
         task_id, worker = self.submit()
         run = self.cli("status", task_id)
         self.assertEqual(run.lines[:3], [f"id={task_id}", f"worker={worker}", "state=waiting"])
         self.assertTrue(run.lines[3].startswith("deadline="))
+        self.assertNotIn("runs=", run.text, "runs= is omitted before run 1")
         self.assertEqual(json.loads(self.cli("status", task_id, "--json").text)["state"], "waiting")
-        self.gate(f"claim {task_id}", worker=worker)
-        self.assertIn("state=claimed", self.cli("status", task_id).lines)
+        self.wake_and_claim(task_id, worker=worker)
+        lines = self.cli("status", task_id).lines
+        self.assertIn("state=claimed", lines)
+        self.assertIn("runs=1", lines)
         self.assertEqual(self.cli("status", "task-none").code, 1)
         self.assertEqual(self.cli("status", "Bad Id").code, 1)
 
@@ -151,7 +175,7 @@ class FollowTests(TaskCase):
         expected = {"done": 0, "blocked": 3, "failed": 4, "expired": 4, "invalid": 4, "cancelled": 5}
         for status, code in expected.items():
             with self.subTest(status=status):
-                task_id, worker = self.submit("--worker", "muse-1")
+                task_id, _ = self.submit("--worker", "muse-1")
                 self.finish(task_id, status)
                 run = self.cli("wait", task_id, "--timeout", "5")
                 self.assertEqual(run.code, code)
@@ -180,7 +204,7 @@ class FollowTests(TaskCase):
         self.assertEqual(run.lines[:3], [f"id={task_id}", "worker=muse-1", "state=done"])
         self.assertIn("result=result.md", run.lines)
         self.assertIn("files=1 bytes=1", run.lines)
-        self.assertEqual((self.home / "got" / "out" / "out" / "r.txt").read_bytes(), b"R")
+        self.assertEqual((self.home / "got" / "out" / "r.txt").read_bytes(), b"R")
         self.assertEqual((self.home / "got" / "result.md").read_bytes(), b"result text")
         self.assertEqual(self.cli("fetch", task_id, "--to", str(self.home / "got")).code, 1, "not into a folder that has files")
 
@@ -191,15 +215,27 @@ class FollowTests(TaskCase):
         self.assertIn("not ended", run.err)
 
     def test_cancel(self):
+        # Waiting -> removed.
         task_id, worker = self.submit()
         run = self.cli("cancel", task_id)
         self.assertEqual((run.code, run.lines), (0, [f"id={task_id}", f"worker={worker}", "was=waiting", "result=removed"]))
         self.assertEqual(self.cli("status", task_id).code, 1)
-        task_id, worker = self.submit("--worker", "muse-1")
-        self.gate(f"claim {task_id}", worker="muse-1")
+
+        # Claimed, woken but not started -> cancelled at once.
+        task_id, _ = self.submit("--worker", "muse-1")
+        with mock.patch.object(gate, "WATCH_SECONDS", 0):
+            self.gate("watch", worker="muse-1")
+        self.assertEqual(self.cli("cancel", task_id).lines[-2:], ["was=claimed", "result=cancelled"])
+        self.assertIn("state=cancelled", self.cli("status", task_id).lines)
+
+        # Claimed and working -> cancel requested.
+        task_id, _ = self.submit("--worker", "muse-1")
+        self.wake_and_claim(task_id, worker="muse-1")
         self.assertEqual(self.cli("cancel", task_id).lines[-2:], ["was=claimed", "result=cancel requested"])
         self.assertIn("cancel_requested=yes", self.cli("status", task_id).lines)
-        self.gate(f"finish {task_id} cancelled", b"stopped", worker="muse-1")
+        self.gate_finish(f"{task_id} cancelled", b"stopped", worker="muse-1")
+
+        # Already ended -> refused.
         run = self.cli("cancel", task_id)
         self.assertEqual(run.code, 1)
         self.assertIn("ended already: cancelled", run.err)
@@ -240,12 +276,6 @@ class InitTests(PoolTestCase):
         self.assertEqual(run.code, 1)
         self.assertIn("too much text", run.err)
 
-    def test_a_shell_worker(self):
-        run = self.cli("init", "legacy", "--kind", "shell", "--root", str(self.home / "q"), "--files", str(self.home / "f"))
-        self.assertEqual((run.code, run.out), (0, b""), run.err)
-        self.assertEqual(self.cli("init", "legacy", "--kind", "shell", "--root", str(self.home / "q"), "--files", str(self.home / "f"), stdin=fake_key()).code, 1)
-        self.assertEqual(self.cli("init", "other", "--kind", "shell").code, 1, "a shell worker needs a root")
-
     def test_what_the_settings_say_is_checked_on_every_command(self):
         config.settings_path().parent.mkdir(parents=True)
         config.settings_path().write_text(json.dumps({"workers": [{"name": "muse-1", "color": "red"}]}))
@@ -280,7 +310,7 @@ class ReadPipedTests(PoolTestCase):
         read_end, write_end = os.pipe()
         try:
             with os.fdopen(read_end, encoding="utf-8") as handle:
-                self.assertIsNone(task.read_piped(handle))          # the writer is still open and says nothing
+                self.assertIsNone(task.read_piped(handle))
         finally:
             os.close(write_end)
 
@@ -311,15 +341,22 @@ class ProgramTests(PoolTestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         line = done.stdout.strip()
         self.assertTrue(line.startswith(f'restrict,command="{SKILL}/bin/muse-gate muse-2" ssh-ed25519 '), line)
-        self.assertEqual(self.muse_gate("poll").stdout, b"state=ok\n")
+        # Write a fresh heartbeat via STOP-watch so submit sees muse-2 alive without sleeping 50 s.
+        stop = self.home / "muse-pool" / "muse-2" / "STOP"
+        stop.write_text("")
+        self.assertEqual(self.muse_gate("watch").stdout, b"silent: the owner stopped this worker\n")
+        stop.unlink()
+        self.alive("muse-2")
         instructions = self.instructions("Write hello.\n")
         done = self.muse_task("submit", "--instructions", instructions, "--in", str(self.file("in.txt", b"hello")))
         task_id, worker = done.stdout.split()
         self.assertEqual(worker, "muse-2")
-        self.assertEqual(self.muse_gate(f"claim {task_id}").returncode, 0)
-        self.assertEqual(self.muse_gate(f"get {task_id} in.txt").stdout, b"hello")
-        self.assertEqual(self.muse_gate(f"put {task_id} out.txt", b"HELLO").returncode, 0)
-        self.assertEqual(self.muse_gate(f"finish {task_id} done", b"Done.").returncode, 0)
+        watch = self.muse_gate("watch")
+        self.assertTrue(watch.stdout.startswith(b"wake: "), watch.stdout)
+        self.assertEqual(self.muse_gate(f"claim {task_id} 1").returncode, 0)
+        self.assertEqual(self.muse_gate(f"get {task_id} in/in.txt").stdout, b"hello")
+        self.assertEqual(self.muse_gate(f"put {task_id} out/out.txt 5", b"HELLO").returncode, 0)
+        self.assertEqual(self.muse_gate(f"finish {task_id} done 5", b"Done.").returncode, 0)
         self.assertEqual(self.muse_task("wait", task_id, "--timeout", "10").returncode, 0)
         done = self.muse_task("fetch", task_id, "--to", str(self.home / "result"))
         self.assertEqual(done.returncode, 0, done.stderr)
